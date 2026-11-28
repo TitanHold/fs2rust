@@ -31,30 +31,72 @@ use fs2rust_search::{
     HashFilesConfig, HashFilesProvider, SearchFilesConfig, SearchFilesProvider, ShellLinkFile, ShellLinkHeader,
     ShortcutsConfig, ShortcutsDeleteAction, ShortcutsFixAction, ShortcutsProvider, StringData, TimestampChange,
 };
-use guap_mcp::{ActionCommand, McpServerRegistry, PolicyMode};
+use guap_mcp::{ActionCommand, McpServerRegistry, PolicyMode, RollbackStore};
 use guap_table::{ColumnDef, ColumnType, TableData, TableProvider, TableSchema};
 
 #[derive(Clone)]
 pub struct SuiteWiring {
     pub providers: Vec<Arc<dyn TableProvider>>,
     pub actions: Vec<Arc<dyn ActionCommand>>,
+    pub rollback_store: Arc<RollbackStore>,
 }
 
-static SYNTHETIC_SEARCH_ROOT: OnceLock<PathBuf> = OnceLock::new();
+struct SyntheticSearchGuard {
+    _dir: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
+
+static SYNTHETIC_SEARCH_ROOT: OnceLock<SyntheticSearchGuard> = OnceLock::new();
+
+fn populate_synthetic_search_dir(dir: &Path) {
+    let sub = dir.join("sub");
+    let _ = std::fs::create_dir_all(&sub);
+    let _ = std::fs::write(dir.join("alpha.txt"), b"fs2rust synthetic search alpha\n");
+    let _ = std::fs::write(sub.join("beta.txt"), b"fs2rust synthetic search beta\n");
+    let lnk = build_synthetic_lnk_bytes(r"C:\Tools\fs2rust-demo.exe", r"C:\Tools", "--help");
+    let _ = std::fs::write(dir.join("demo.lnk"), lnk);
+}
+
+fn create_private_synthetic_search_root() -> SyntheticSearchGuard {
+    match tempfile::Builder::new().prefix("fs2rust-search-").tempdir() {
+        Ok(tmp) => {
+            let path = tmp.path().to_path_buf();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+            populate_synthetic_search_dir(&path);
+            SyntheticSearchGuard { _dir: Some(tmp), path }
+        }
+        Err(_) => {
+            let fallback = std::env::temp_dir().join(format!("fs2rust-search-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&fallback);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
+            }
+            populate_synthetic_search_dir(&fallback);
+            SyntheticSearchGuard {
+                _dir: None,
+                path: fallback,
+            }
+        }
+    }
+}
 
 pub fn synthetic_search_root() -> PathBuf {
     SYNTHETIC_SEARCH_ROOT
-        .get_or_init(|| {
-            let dir = std::env::temp_dir().join("fs2rust_synthetic_search_root");
-            let sub = dir.join("sub");
-            let _ = std::fs::create_dir_all(&sub);
-            let _ = std::fs::write(dir.join("alpha.txt"), b"fs2rust synthetic search alpha\n");
-            let _ = std::fs::write(sub.join("beta.txt"), b"fs2rust synthetic search beta\n");
-            let lnk = build_synthetic_lnk_bytes(r"C:\Tools\fs2rust-demo.exe", r"C:\Tools", "--help");
-            let _ = std::fs::write(dir.join("demo.lnk"), lnk);
-            dir
-        })
+        .get_or_init(create_private_synthetic_search_root)
+        .path
         .clone()
+}
+
+fn utc_timestamp(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, hour, min, sec)
+        .single()
+        .unwrap_or_else(Utc::now)
 }
 
 pub fn build_synthetic_lnk_bytes(target: &str, working_dir: &str, args: &str) -> Vec<u8> {
@@ -167,13 +209,16 @@ impl NtfsBackend for MockNtfsBackend {
     fn set_volume_mount_point(&self, mount_point: &str, volume_guid: &str) -> Result<(), FsError> {
         self.mounted
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push((mount_point.to_string(), volume_guid.to_string()));
         Ok(())
     }
 
     fn delete_volume_mount_point(&self, mount_point: &str) -> Result<(), FsError> {
-        self.mounted.lock().unwrap().retain(|(mp, _)| mp != mount_point);
+        self.mounted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(mp, _)| mp != mount_point);
         Ok(())
     }
 
@@ -201,7 +246,7 @@ impl NtfsBackend for MockNtfsBackend {
         _max_events: usize,
         include_op_end: bool,
     ) -> Result<Vec<KernelFileRawEvent>, FsError> {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 24, 1, 0, 0).unwrap();
+        let ts = utc_timestamp(2026, 11, 24, 1, 0, 0);
         Ok(vec![KernelFileRawEvent {
             event_id: if include_op_end { 24 } else { 15 },
             pid: 4242,
@@ -225,7 +270,7 @@ impl NtfsBackend for MockNtfsBackend {
         _duration_ms: u64,
         _max_events: usize,
     ) -> Result<Vec<FolderChangeEntry>, FsError> {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 24, 1, 0, 0).unwrap();
+        let ts = utc_timestamp(2026, 11, 24, 1, 0, 0);
         Ok(vec![FolderChangeEntry {
             timestamp: ts,
             action: FolderChangeAction::Modified,
@@ -301,7 +346,10 @@ impl NtfsBackend for MockNtfsBackend {
     }
 
     fn delete_ads(&self, full_stream_path: &str) -> Result<(), FsError> {
-        self.deleted_ads.lock().unwrap().push(full_stream_path.to_string());
+        self.deleted_ads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(full_stream_path.to_string());
         Ok(())
     }
 
@@ -343,10 +391,11 @@ impl NtfsBackend for MockNtfsBackend {
         canonical_name: &str,
         value: &str,
     ) -> Result<FilePropertyEntry, FsError> {
-        self.set_props
-            .lock()
-            .unwrap()
-            .push((file_path.to_path_buf(), canonical_name.to_string(), value.to_string()));
+        self.set_props.lock().unwrap_or_else(|e| e.into_inner()).push((
+            file_path.to_path_buf(),
+            canonical_name.to_string(),
+            value.to_string(),
+        ));
         Ok(FilePropertyEntry {
             file_path: file_path.to_string_lossy().into_owned(),
             canonical_name: canonical_name.to_string(),
@@ -366,7 +415,7 @@ impl NtfsBackend for MockNtfsBackend {
         _max_records: usize,
         _mode: UsnQueryMode,
     ) -> Result<Vec<UsnRecord>, FsError> {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 24, 1, 0, 0).unwrap();
+        let ts = utc_timestamp(2026, 11, 24, 1, 0, 0);
         Ok(vec![UsnRecord {
             usn: 4096,
             timestamp: ts,
@@ -400,73 +449,86 @@ fn default_codegen_template() -> CodegenTemplate {
 }
 
 fn build_default_data_providers(synthetic: bool) -> Vec<Arc<dyn TableProvider>> {
+    let mut providers: Vec<Arc<dyn TableProvider>> = Vec::with_capacity(7);
+
     if synthetic {
         let csv_bytes = b"name,size,active\nalpha.txt,128,true\nbeta.log,256,false\n";
-        let csv_provider = CsvTableProvider::from_bytes("synthetic.csv", csv_bytes, CsvViewOptions::default())
-            .expect("synthetic csv parses");
+        match CsvTableProvider::from_bytes("synthetic.csv", csv_bytes, CsvViewOptions::default()) {
+            Ok(p) => providers.push(Arc::new(p)),
+            Err(err) => tracing::warn!(error = %err, "failed building synthetic csv provider"),
+        }
 
-        let left_csv = CsvTableProvider::from_bytes(
-            "left.csv",
-            b"id,name,size\n1,alpha.txt,128\n2,beta.log,256\n",
-            CsvViewOptions::default(),
-        )
-        .expect("left csv parses");
-        let right_csv = CsvTableProvider::from_bytes(
-            "right.csv",
-            b"id,name,size\n1,alpha.txt,128\n2,beta.log,512\n3,gamma.md,64\n",
-            CsvViewOptions::default(),
-        )
-        .expect("right csv parses");
-        let compare_provider = TableCompareProvider::compare(
-            TableInput::Provider(Arc::new(left_csv)),
-            TableInput::Provider(Arc::new(right_csv)),
-            TableCompareOptions::default(),
-        )
-        .expect("synthetic compare succeeds");
+        match (
+            CsvTableProvider::from_bytes(
+                "left.csv",
+                b"id,name,size\n1,alpha.txt,128\n2,beta.log,256\n",
+                CsvViewOptions::default(),
+            ),
+            CsvTableProvider::from_bytes(
+                "right.csv",
+                b"id,name,size\n1,alpha.txt,128\n2,beta.log,512\n3,gamma.md,64\n",
+                CsvViewOptions::default(),
+            ),
+        ) {
+            (Ok(left_csv), Ok(right_csv)) => match TableCompareProvider::compare(
+                TableInput::Provider(Arc::new(left_csv)),
+                TableInput::Provider(Arc::new(right_csv)),
+                TableCompareOptions::default(),
+            ) {
+                Ok(p) => providers.push(Arc::new(p)),
+                Err(err) => tracing::warn!(error = %err, "failed building synthetic compare provider"),
+            },
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(error = %err, "failed parsing synthetic compare csv inputs")
+            }
+        }
 
-        let query_provider = TabularQueryProvider::from_source(
+        match TabularQueryProvider::from_source(
             TabularQuerySource::StdinBytes(csv_bytes.to_vec()),
             &TabularQueryRequest::default(),
-        )
-        .expect("synthetic query succeeds");
+        ) {
+            Ok(p) => providers.push(Arc::new(p)),
+            Err(err) => tracing::warn!(error = %err, "failed building synthetic tabular query provider"),
+        }
 
-        let exif_provider = ExifDataViewProvider::from_bytes("synthetic.jpg", build_synthetic_jpeg_exif_bytes());
+        providers.push(Arc::new(ExifDataViewProvider::from_bytes(
+            "synthetic.jpg",
+            build_synthetic_jpeg_exif_bytes(),
+        )));
 
-        let codegen_provider = SimpleCodeGeneratorProvider::from_input(
+        match SimpleCodeGeneratorProvider::from_input(
             &CodegenInput::Json {
                 json_text: r#"[{"name":"SAMPLE_KEY","value":"fs2rust"}]"#.to_string(),
             },
             &default_codegen_template(),
-        )
-        .expect("synthetic codegen succeeds");
+        ) {
+            Ok(p) => providers.push(Arc::new(p)),
+            Err(err) => tracing::warn!(error = %err, "failed building synthetic codegen provider"),
+        }
 
-        let html_provider = HtmlAsTextProvider::from_bytes(
+        providers.push(Arc::new(HtmlAsTextProvider::from_bytes(
             "synthetic.html",
             b"<html><head><title>FS2Rust Sample</title></head><body><h1>Hello</h1><p>Visit <a href=\"https://guap.ca/fs2rust/\">FS2Rust</a>.</p></body></html>",
             &HtmlAsTextOptions::default(),
-        );
+        )));
 
-        let addr_provider = AddrViewProvider::from_bytes(
+        match AddrViewProvider::from_bytes(
             "synthetic.vcf",
             b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEMAIL:ada@example.org\r\nORG:Analytical Engine\r\nEND:VCARD\r\n",
             ContactFormat::VCard,
-        )
-        .expect("synthetic vcard parses");
+        ) {
+            Ok(p) => providers.push(Arc::new(p)),
+            Err(err) => tracing::warn!(error = %err, "failed building synthetic vcard provider"),
+        }
 
-        return vec![
-            Arc::new(csv_provider),
-            Arc::new(compare_provider),
-            Arc::new(query_provider),
-            Arc::new(exif_provider),
-            Arc::new(codegen_provider),
-            Arc::new(html_provider),
-            Arc::new(addr_provider),
-        ];
+        return providers;
     }
 
     let sample_csv = b"column_1,column_2\n";
-    let csv_provider = CsvTableProvider::from_bytes("sample.csv", sample_csv, CsvViewOptions::default())
-        .expect("sample csv header parses");
+    match CsvTableProvider::from_bytes("sample.csv", sample_csv, CsvViewOptions::default()) {
+        Ok(p) => providers.push(Arc::new(p)),
+        Err(err) => tracing::warn!(error = %err, "failed building default csv provider"),
+    }
 
     let empty_schema = TableSchema::new(
         "sample_table",
@@ -481,40 +543,42 @@ fn build_default_data_providers(synthetic: bool) -> Vec<Arc<dyn TableProvider>> 
         rows: Vec::new(),
         total_rows: 0,
     };
-    let compare_provider = TableCompareProvider::compare(
+    match TableCompareProvider::compare(
         TableInput::TableData(empty_table.clone()),
         TableInput::TableData(empty_table),
         TableCompareOptions::default(),
-    )
-    .expect("empty table compare succeeds");
+    ) {
+        Ok(p) => providers.push(Arc::new(p)),
+        Err(err) => tracing::warn!(error = %err, "failed building default table compare provider"),
+    }
 
-    let query_provider = TabularQueryProvider::from_source(
+    match TabularQueryProvider::from_source(
         TabularQuerySource::StdinBytes(sample_csv.to_vec()),
         &TabularQueryRequest::default(),
-    )
-    .expect("empty query succeeds");
+    ) {
+        Ok(p) => providers.push(Arc::new(p)),
+        Err(err) => tracing::warn!(error = %err, "failed building default tabular query provider"),
+    }
 
-    let exif_provider = ExifDataViewProvider::from_paths(Vec::new());
-    let codegen_provider = SimpleCodeGeneratorProvider::from_input(
+    providers.push(Arc::new(ExifDataViewProvider::from_paths(Vec::new())));
+
+    match SimpleCodeGeneratorProvider::from_input(
         &CodegenInput::Json {
             json_text: "[]".to_string(),
         },
         &default_codegen_template(),
-    )
-    .expect("empty codegen succeeds");
-    let html_provider =
-        HtmlAsTextProvider::from_paths(&[], &HtmlAsTextOptions::default()).expect("empty html_as_text succeeds");
-    let addr_provider = AddrViewProvider::from_records(Vec::new());
+    ) {
+        Ok(p) => providers.push(Arc::new(p)),
+        Err(err) => tracing::warn!(error = %err, "failed building default codegen provider"),
+    }
 
-    vec![
-        Arc::new(csv_provider),
-        Arc::new(compare_provider),
-        Arc::new(query_provider),
-        Arc::new(exif_provider),
-        Arc::new(codegen_provider),
-        Arc::new(html_provider),
-        Arc::new(addr_provider),
-    ]
+    match HtmlAsTextProvider::from_paths(&[], &HtmlAsTextOptions::default()) {
+        Ok(p) => providers.push(Arc::new(p)),
+        Err(err) => tracing::warn!(error = %err, "failed building default html_as_text provider"),
+    }
+
+    providers.push(Arc::new(AddrViewProvider::from_records(Vec::new())));
+    providers
 }
 
 pub fn build_suite_wiring(offline: bool, roots: Vec<PathBuf>) -> SuiteWiring {
@@ -610,20 +674,41 @@ pub fn build_suite_wiring(offline: bool, roots: Vec<PathBuf>) -> SuiteWiring {
     ];
     providers.extend(build_default_data_providers(false));
 
+    let rollback_store = Arc::new(RollbackStore::in_memory());
     let actions: Vec<Arc<dyn ActionCommand>> = vec![
         // fs2rust-search (4)
-        Arc::new(BulkFileTimeAction::new(Arc::clone(&os_fs))),
-        Arc::new(FolderTimeUpdateAction::new(Arc::clone(&os_fs))),
-        Arc::new(ShortcutsFixAction::new(Arc::clone(&os_fs))),
-        Arc::new(ShortcutsDeleteAction::new(os_fs)),
+        Arc::new(BulkFileTimeAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(FolderTimeUpdateAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(ShortcutsFixAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(ShortcutsDeleteAction::new(os_fs).with_rollback_store(Arc::clone(&rollback_store))),
         // fs2rust-ntfs (4)
-        Arc::new(DriveLetterAssignAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(DriveLetterRemoveAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(AlternateStreamDeleteAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(PropertySystemSetAction::new(ntfs_backend).with_policy(policy)),
+        Arc::new(
+            DriveLetterAssignAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            DriveLetterRemoveAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            AlternateStreamDeleteAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            PropertySystemSetAction::new(ntfs_backend)
+                .with_policy(policy)
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
     ];
 
-    SuiteWiring { providers, actions }
+    SuiteWiring {
+        providers,
+        actions,
+        rollback_store,
+    }
 }
 
 pub fn build_synthetic_suite_wiring() -> SuiteWiring {
@@ -635,14 +720,14 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
     let disk_root = synthetic_search_root();
     let mock_fs = Arc::new(MockFileSystem::new());
     let ts_old = FileTimestamps {
-        created: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
-        modified: Some(Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap()),
-        accessed: Some(Utc.with_ymd_and_hms(2026, 1, 3, 0, 0, 0).unwrap()),
+        created: Some(utc_timestamp(2026, 1, 1, 0, 0, 0)),
+        modified: Some(utc_timestamp(2026, 1, 2, 0, 0, 0)),
+        accessed: Some(utc_timestamp(2026, 1, 3, 0, 0, 0)),
     };
     let ts_new = FileTimestamps {
-        created: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
-        modified: Some(Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap()),
-        accessed: Some(Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap()),
+        created: Some(utc_timestamp(2026, 1, 1, 0, 0, 0)),
+        modified: Some(utc_timestamp(2026, 6, 15, 12, 0, 0)),
+        accessed: Some(utc_timestamp(2026, 6, 15, 12, 0, 0)),
     };
     let attrs = FileAttributes::default();
     mock_fs.insert_dir("/mock", ts_old, attrs);
@@ -684,7 +769,7 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
         ..HashFilesConfig::default()
     };
 
-    let sample_ts = Utc.with_ymd_and_hms(2026, 11, 24, 1, 0, 0).unwrap();
+    let sample_ts = utc_timestamp(2026, 11, 24, 1, 0, 0);
     let sample_kernel_events = vec![
         KernelFileRawEvent {
             event_id: 15,
@@ -718,11 +803,11 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
 
     let ntfs_cfg = NtfsToolsConfig {
         drive_letter: DriveLetterConfig {
-            offline_entries: Some(ntfs_mock.list_drive_letters().unwrap()),
+            offline_entries: ntfs_mock.list_drive_letters().ok(),
             ..DriveLetterConfig::default()
         },
         disk_counters: DiskCountersConfig {
-            offline_records: Some(ntfs_mock.query_disk_counters(&[]).unwrap()),
+            offline_records: ntfs_mock.query_disk_counters(&[]).ok(),
             ..DiskCountersConfig::default()
         },
         file_activity: FileActivityConfig {
@@ -730,7 +815,7 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
             ..FileActivityConfig::default()
         },
         folder_changes: FolderChangesConfig {
-            offline_changes: Some(ntfs_mock.watch_folder_changes(Path::new("/mock"), true, 0, 16).unwrap()),
+            offline_changes: ntfs_mock.watch_folder_changes(Path::new("/mock"), true, 0, 16).ok(),
             ..FolderChangesConfig::default()
         },
         file_access_error: FileAccessErrorConfig {
@@ -738,31 +823,27 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
             ..FileAccessErrorConfig::default()
         },
         app_read_write: AppReadWriteConfig {
-            offline_t1: Some(ntfs_mock.snapshot_process_io().unwrap()),
+            offline_t1: ntfs_mock.snapshot_process_io().ok(),
             ..AppReadWriteConfig::default()
         },
         disk_smart: DiskSmartConfig {
-            offline_records: Some(ntfs_mock.query_disk_smart(&[]).unwrap()),
+            offline_records: ntfs_mock.query_disk_smart(&[]).ok(),
             ..DiskSmartConfig::default()
         },
         alternate_stream: AlternateStreamConfig {
-            offline_records: Some(ntfs_mock.enumerate_ads(&[], false, false).unwrap()),
+            offline_records: ntfs_mock.enumerate_ads(&[], false, false).ok(),
             ..AlternateStreamConfig::default()
         },
         ntfs_links: NtfsLinksConfig {
-            offline_entries: Some(ntfs_mock.inspect_ntfs_links(&[], false, true).unwrap()),
+            offline_entries: ntfs_mock.inspect_ntfs_links(&[], false, true).ok(),
             ..NtfsLinksConfig::default()
         },
         property_system: PropertySystemConfig {
-            offline_entries: Some(ntfs_mock.read_file_properties(Path::new("/mock/alpha.txt")).unwrap()),
+            offline_entries: ntfs_mock.read_file_properties(Path::new("/mock/alpha.txt")).ok(),
             ..PropertySystemConfig::default()
         },
         usn_journal: UsnJournalConfig {
-            offline_records: Some(
-                ntfs_mock
-                    .read_usn_journal("C:", 0, 0, 64, UsnQueryMode::Journal)
-                    .unwrap(),
-            ),
+            offline_records: ntfs_mock.read_usn_journal("C:", 0, 0, 64, UsnQueryMode::Journal).ok(),
             ..UsnJournalConfig::default()
         },
         action_policy: PolicyContext::default(),
@@ -828,20 +909,45 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
     ];
     providers.extend(build_default_data_providers(true));
 
+    let rollback_store = Arc::new(RollbackStore::in_memory());
     let actions: Vec<Arc<dyn ActionCommand>> = vec![
         // fs2rust-search (4)
-        Arc::new(BulkFileTimeAction::new(Arc::clone(&fs_backend))),
-        Arc::new(FolderTimeUpdateAction::new(Arc::clone(&fs_backend))),
-        Arc::new(ShortcutsFixAction::new(Arc::clone(&fs_backend))),
-        Arc::new(ShortcutsDeleteAction::new(fs_backend)),
+        Arc::new(BulkFileTimeAction::new(Arc::clone(&fs_backend)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(FolderTimeUpdateAction::new(Arc::clone(&fs_backend)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(ShortcutsFixAction::new(Arc::clone(&fs_backend)).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(ShortcutsDeleteAction::new(fs_backend).with_rollback_store(Arc::clone(&rollback_store))),
         // fs2rust-ntfs (4)
-        Arc::new(DriveLetterAssignAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(DriveLetterRemoveAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(AlternateStreamDeleteAction::new(Arc::clone(&ntfs_backend)).with_policy(policy.clone())),
-        Arc::new(PropertySystemSetAction::new(ntfs_backend).with_policy(policy)),
+        Arc::new(
+            DriveLetterAssignAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            DriveLetterRemoveAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            AlternateStreamDeleteAction::new(Arc::clone(&ntfs_backend))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            PropertySystemSetAction::new(ntfs_backend)
+                .with_policy(policy)
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
     ];
 
-    (SuiteWiring { providers, actions }, mock_fs, ntfs_mock)
+    (
+        SuiteWiring {
+            providers,
+            actions,
+            rollback_store,
+        },
+        mock_fs,
+        ntfs_mock,
+    )
 }
 
 pub fn registry_from_wiring(policy: PolicyMode, wiring: SuiteWiring) -> McpServerRegistry {
@@ -882,6 +988,7 @@ mod tests {
         let (wiring, mock_fs, ntfs_mock) = build_synthetic_suite_wiring_with_mocks();
         assert_eq!(wiring.providers.len(), 24, "expected exactly 24 TableProviders");
         assert_eq!(wiring.actions.len(), 8, "expected exactly 8 ActionCommands");
+        let rollback_store = Arc::clone(&wiring.rollback_store);
 
         let mut reg = registry_from_wiring(PolicyMode::ReadOnlyOnly, wiring);
 
@@ -1038,7 +1145,50 @@ mod tests {
             );
         }
 
-        // (c) AllowMutating + confirm_destructive=true + dry_run=true -> succeeds with 0 mutations
+        // (c) DryRunOnly allows dry_run=true without confirm_destructive and blocks dry_run=false even with confirm_destructive=true
+        reg.set_policy(PolicyMode::DryRunOnly);
+        for (name, base_args) in &action_cases {
+            let mut preview_args = base_args.clone();
+            preview_args["dry_run"] = json!(true);
+            let resp = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 35,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": preview_args }
+                }))
+                .unwrap();
+            assert!(
+                resp.get("error").is_none(),
+                "DryRunOnly preview failed for {name}: {resp}"
+            );
+            let body: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(
+                body.get("rollback_snapshot").is_some(),
+                "missing rollback_snapshot preview on {name}"
+            );
+
+            let mut live_args = base_args.clone();
+            live_args["confirm_destructive"] = json!(true);
+            live_args["dry_run"] = json!(false);
+            let blocked = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 36,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": live_args }
+                }))
+                .unwrap();
+            assert_eq!(
+                blocked["error"]["code"],
+                json!(-32003),
+                "DryRunOnly must block live mutation for {name}"
+            );
+        }
+        assert!(rollback_store.is_empty().unwrap());
+
+        // (d) AllowMutating + confirm_destructive=true + dry_run=true -> succeeds with 0 mutations
+        reg.set_policy(PolicyMode::AllowMutating);
         for (name, base_args) in &action_cases {
             let mut args = base_args.clone();
             args["confirm_destructive"] = json!(true);
@@ -1058,8 +1208,9 @@ mod tests {
         assert!(ntfs_mock.deleted_ads.lock().unwrap().is_empty());
         assert!(ntfs_mock.set_props.lock().unwrap().is_empty());
         assert!(mock_fs.exists(Path::new("/mock/broken.lnk")));
+        assert!(rollback_store.is_empty().unwrap());
 
-        // (d) AllowMutating + confirm_destructive=true + dry_run=false -> applies on mock backends
+        // (e) AllowMutating + confirm_destructive=true + dry_run=false -> applies on mock backends & records RollbackSnapshots
         for (name, base_args) in &action_cases {
             let mut args = base_args.clone();
             args["confirm_destructive"] = json!(true);
@@ -1074,9 +1225,34 @@ mod tests {
                 .unwrap();
             assert!(resp.get("error").is_none(), "apply failed for {name}: {resp}");
             assert_eq!(resp["result"]["isError"], json!(false));
+            let body: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            let snap_id = body["rollback_snapshot"]["snapshot_id"]
+                .as_str()
+                .expect("applied action must return rollback_snapshot.snapshot_id");
+            assert!(
+                rollback_store.get(snap_id).unwrap().is_some(),
+                "rollback_snapshot {snap_id} for {name} not persisted in RollbackStore"
+            );
         }
+        assert_eq!(rollback_store.len().unwrap(), 8);
         assert_eq!(ntfs_mock.deleted_ads.lock().unwrap().len(), 1);
         assert_eq!(ntfs_mock.set_props.lock().unwrap().len(), 1);
         assert!(!mock_fs.exists(Path::new("/mock/broken.lnk")));
+    }
+
+    #[test]
+    fn synthetic_search_root_uses_private_per_instance_tempdir() {
+        let root = synthetic_search_root();
+        assert!(root.is_dir());
+        assert_ne!(
+            root.file_name().and_then(|n| n.to_str()),
+            Some("fs2rust_synthetic_search_root")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 private tempdir, got {mode:o}");
+        }
     }
 }

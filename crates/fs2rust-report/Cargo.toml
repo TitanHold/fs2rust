@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+publish = false
 description = "7-format table reporting and SHA-256/512 Merkle chain-of-custody generator for fs2rust"
 
 [dependencies]

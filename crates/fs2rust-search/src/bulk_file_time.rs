@@ -1,6 +1,6 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use fs2rust_core::{FileAttributes, FileEntry, FileSystemOps, FileTimestamps, FsError, PolicyContext};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -231,6 +231,7 @@ impl TableProvider for BulkFileTimePreviewProvider {
 pub struct BulkFileTimeAction {
     backend: Arc<dyn FileSystemOps>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl BulkFileTimeAction {
@@ -238,11 +239,17 @@ impl BulkFileTimeAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -429,6 +436,34 @@ impl ActionCommand for BulkFileTimeAction {
             self.policy.check_path_allowed(&plan.path).map_err(McpToolError::from)?;
         }
 
+        let before_entries: Vec<Value> = plans
+            .iter()
+            .map(|p| {
+                json!({
+                    "path": p.path.to_string_lossy(),
+                    "is_dir": p.is_dir,
+                    "old_created": p.old_ts.created,
+                    "old_modified": p.old_ts.modified,
+                    "old_accessed": p.old_ts.accessed,
+                    "old_attributes_raw": p.old_attrs.to_raw(),
+                    "old_attributes_flags": p.old_attrs.format_flags(),
+                    "will_change": p.will_change,
+                })
+            })
+            .collect();
+        let target_label = if spec.targets.len() == 1 {
+            spec.targets[0].to_string_lossy().into_owned()
+        } else {
+            format!("{} targets", spec.targets.len())
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            target_label,
+            json!({ "entries": before_entries }),
+            "Re-apply bulk_file_time_apply with each entry's old_created/old_modified/old_accessed and old_attributes_flags",
+            true,
+        );
+
         if dry_run {
             let planned_changes: Vec<Value> = plans
                 .iter()
@@ -447,6 +482,7 @@ impl ActionCommand for BulkFileTimeAction {
                 "mode": "dry_run",
                 "planned": planned_changes.len(),
                 "changes": planned_changes,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -478,11 +514,14 @@ impl ActionCommand for BulkFileTimeAction {
             }
         }
 
+        let recorded = self.rollback_store.record(snapshot)?;
+
         Ok(json!({
             "mode": "applied",
             "succeeded": succeeded,
             "failed": failed,
             "results": results,
+            "rollback_snapshot": recorded,
         }))
     }
 }

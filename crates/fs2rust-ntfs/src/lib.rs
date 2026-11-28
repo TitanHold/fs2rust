@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod aligned_buf;
 pub mod app_io;
 pub mod backend;
 pub mod bin_util;
@@ -63,7 +64,7 @@ pub use usn_journal::{
 };
 
 use fs2rust_core::PolicyContext;
-use guap_mcp::McpServerRegistry;
+use guap_mcp::{McpServerRegistry, RollbackStore};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +96,17 @@ pub fn register_ntfs_tools_with_backend(
     registry: &mut McpServerRegistry,
     backend: Arc<dyn NtfsBackend>,
     cfg: NtfsToolsConfig,
+) {
+    register_ntfs_tools_with_backend_and_rollback(registry, backend, cfg, Arc::new(RollbackStore::in_memory()));
+}
+
+/// Register all 11 `fs2rust-ntfs` `TableProvider`s and 4 mutating `ActionCommand`s
+/// using a caller-supplied `NtfsBackend` and shared [`RollbackStore`].
+pub fn register_ntfs_tools_with_backend_and_rollback(
+    registry: &mut McpServerRegistry,
+    backend: Arc<dyn NtfsBackend>,
+    cfg: NtfsToolsConfig,
+    rollback_store: Arc<RollbackStore>,
 ) {
     registry.register_table(Arc::new(DriveLetterProvider::new(
         cfg.drive_letter,
@@ -143,13 +155,23 @@ pub fn register_ntfs_tools_with_backend(
 
     let policy = cfg.action_policy;
     registry.register_action(Arc::new(
-        DriveLetterAssignAction::new(Arc::clone(&backend)).with_policy(policy.clone()),
+        DriveLetterAssignAction::new(Arc::clone(&backend))
+            .with_policy(policy.clone())
+            .with_rollback_store(Arc::clone(&rollback_store)),
     ));
     registry.register_action(Arc::new(
-        DriveLetterRemoveAction::new(Arc::clone(&backend)).with_policy(policy.clone()),
+        DriveLetterRemoveAction::new(Arc::clone(&backend))
+            .with_policy(policy.clone())
+            .with_rollback_store(Arc::clone(&rollback_store)),
     ));
     registry.register_action(Arc::new(
-        AlternateStreamDeleteAction::new(Arc::clone(&backend)).with_policy(policy.clone()),
+        AlternateStreamDeleteAction::new(Arc::clone(&backend))
+            .with_policy(policy.clone())
+            .with_rollback_store(Arc::clone(&rollback_store)),
     ));
-    registry.register_action(Arc::new(PropertySystemSetAction::new(backend).with_policy(policy)));
+    registry.register_action(Arc::new(
+        PropertySystemSetAction::new(backend)
+            .with_policy(policy)
+            .with_rollback_store(rollback_store),
+    ));
 }

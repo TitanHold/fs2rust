@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use fs2rust_core::{FileSystemOps, FileTimestamps, FsError, PolicyContext, WildcardMatcher};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -318,6 +318,7 @@ impl TableProvider for FolderTimeUpdatePreviewProvider {
 pub struct FolderTimeUpdateAction {
     backend: Arc<dyn FileSystemOps>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl FolderTimeUpdateAction {
@@ -325,11 +326,17 @@ impl FolderTimeUpdateAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -413,6 +420,26 @@ impl ActionCommand for FolderTimeUpdateAction {
                 .map_err(McpToolError::from)?;
         }
 
+        let before_folders: Vec<Value> = plans
+            .iter()
+            .map(|p| {
+                json!({
+                    "folder_path": p.folder_path.to_string_lossy(),
+                    "old_created": p.old_created,
+                    "old_modified": p.old_modified,
+                    "old_accessed": p.old_accessed,
+                    "would_update": p.would_update,
+                })
+            })
+            .collect();
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            cfg.root.to_string_lossy().into_owned(),
+            json!({ "folders": before_folders }),
+            "Restore each folder's old_created/old_modified/old_accessed via bulk_file_time_apply",
+            true,
+        );
+
         if dry_run {
             let preview: Vec<Value> = plans
                 .iter()
@@ -430,6 +457,7 @@ impl ActionCommand for FolderTimeUpdateAction {
                 "mode": "dry_run",
                 "folders_scanned": preview.len(),
                 "folders": preview,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -474,11 +502,14 @@ impl ActionCommand for FolderTimeUpdateAction {
             }
         }
 
+        let recorded = self.rollback_store.record(snapshot)?;
+
         Ok(json!({
             "mode": "applied",
             "updated": updated,
             "failed": failed,
             "results": results,
+            "rollback_snapshot": recorded,
         }))
     }
 }

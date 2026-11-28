@@ -5,7 +5,7 @@ use crate::bin_util::{
     decode_utf16le_nul, format_guid_le, read_i32_le, read_u8, read_u16_le, read_u32_le, read_u64_le,
 };
 use fs2rust_core::{FsError, PolicyContext, windows_filetime_to_datetime};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -315,6 +315,7 @@ impl TableProvider for PropertySystemViewProvider {
 pub struct PropertySystemSetAction {
     backend: Arc<dyn NtfsBackend>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl PropertySystemSetAction {
@@ -322,11 +323,17 @@ impl PropertySystemSetAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -379,12 +386,33 @@ impl ActionCommand for PropertySystemSetAction {
         let target = Path::new(file_path);
         self.policy.check_path_allowed(target).map_err(McpToolError::from)?;
 
+        let existing = self.backend.read_file_properties(target).ok().and_then(|props| {
+            props
+                .into_iter()
+                .find(|p| p.canonical_name.eq_ignore_ascii_case(canonical_name))
+        });
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("{file_path}::{canonical_name}"),
+            json!({
+                "file_path": file_path,
+                "canonical_name": canonical_name,
+                "existed": existing.is_some(),
+                "previous_property": existing,
+            }),
+            format!(
+                "Restore '{canonical_name}' on '{file_path}' via property_system_set using previous_property.value"
+            ),
+            true,
+        );
+
         if dry_run {
             return Ok(json!({
                 "mode": "dry_run",
                 "file_path": file_path,
                 "canonical_name": canonical_name,
                 "new_value": value,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -403,6 +431,7 @@ impl ActionCommand for PropertySystemSetAction {
             .backend
             .set_file_property(target, canonical_name, value)
             .map_err(McpToolError::from)?;
+        let recorded = self.rollback_store.record(snapshot)?;
 
         Ok(json!({
             "mode": "applied",
@@ -410,6 +439,7 @@ impl ActionCommand for PropertySystemSetAction {
             "canonical_name": updated.canonical_name,
             "property_key": updated.property_key,
             "new_value": updated.value,
+            "rollback_snapshot": recorded,
         }))
     }
 }

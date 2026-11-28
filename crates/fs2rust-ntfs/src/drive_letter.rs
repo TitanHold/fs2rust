@@ -5,7 +5,7 @@ use crate::bin_util::{
     decode_utf16le_nul, ensure_trailing_backslash, format_guid_le, read_u32_le, read_u64_le, validate_volume_guid_path,
 };
 use fs2rust_core::PolicyContext;
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -241,6 +241,7 @@ fn check_confirm_destructive(args: &Value, policy: &PolicyContext) -> Result<(),
 pub struct DriveLetterAssignAction {
     backend: Arc<dyn NtfsBackend>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl DriveLetterAssignAction {
@@ -248,11 +249,17 @@ impl DriveLetterAssignAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -297,12 +304,32 @@ impl ActionCommand for DriveLetterAssignAction {
             .check_path_allowed(Path::new(&mount_point))
             .map_err(McpToolError::from)?;
 
+        let existing = self.backend.list_drive_letters().ok().and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.drive_letter.eq_ignore_ascii_case(&mount_point))
+        });
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            &mount_point,
+            json!({
+                "mount_point": mount_point,
+                "requested_volume_guid": volume_guid,
+                "previous_mapping": existing,
+            }),
+            format!(
+                "Call drive_letter_remove on '{mount_point}' (and re-assign previous_mapping.volume_guid if one existed)"
+            ),
+            true,
+        );
+
         if dry_run {
             return Ok(json!({
                 "mode": "dry_run",
                 "action": "assign",
                 "mount_point": mount_point,
                 "volume_guid": volume_guid,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -310,12 +337,14 @@ impl ActionCommand for DriveLetterAssignAction {
         self.backend
             .set_volume_mount_point(&mount_point, &volume_guid)
             .map_err(McpToolError::from)?;
+        let recorded = self.rollback_store.record(snapshot)?;
 
         Ok(json!({
             "mode": "applied",
             "action": "assign",
             "mount_point": mount_point,
             "volume_guid": volume_guid,
+            "rollback_snapshot": recorded,
         }))
     }
 }
@@ -324,6 +353,7 @@ impl ActionCommand for DriveLetterAssignAction {
 pub struct DriveLetterRemoveAction {
     backend: Arc<dyn NtfsBackend>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl DriveLetterRemoveAction {
@@ -331,11 +361,17 @@ impl DriveLetterRemoveAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -373,11 +409,38 @@ impl ActionCommand for DriveLetterRemoveAction {
             .check_path_allowed(Path::new(&mount_point))
             .map_err(McpToolError::from)?;
 
+        let existing = self.backend.list_drive_letters().ok().and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.drive_letter.eq_ignore_ascii_case(&mount_point))
+        });
+        let restore_hint = existing
+            .as_ref()
+            .filter(|e| !e.volume_guid.is_empty())
+            .map(|e| {
+                format!(
+                    "Call drive_letter_assign with mount_point='{mount_point}' and volume_guid='{}'",
+                    e.volume_guid
+                )
+            })
+            .unwrap_or_else(|| format!("Re-assign volume GUID to '{mount_point}' via drive_letter_assign"));
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            &mount_point,
+            json!({
+                "mount_point": mount_point,
+                "previous_mapping": existing,
+            }),
+            restore_hint,
+            true,
+        );
+
         if dry_run {
             return Ok(json!({
                 "mode": "dry_run",
                 "action": "remove",
                 "mount_point": mount_point,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -385,11 +448,13 @@ impl ActionCommand for DriveLetterRemoveAction {
         self.backend
             .delete_volume_mount_point(&mount_point)
             .map_err(McpToolError::from)?;
+        let recorded = self.rollback_store.record(snapshot)?;
 
         Ok(json!({
             "mode": "applied",
             "action": "remove",
             "mount_point": mount_point,
+            "rollback_snapshot": recorded,
         }))
     }
 }

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+publish = false
 description = "File search, bulk time/attribute changer, folder time updater, folder size reporter, pure-Rust [MS-SHLLINK] shortcut manager, and streaming multi-hasher for fs2rust"
 
 [dependencies]

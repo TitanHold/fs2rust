@@ -13,8 +13,8 @@ use fs2rust_data::{
     TableCompareProvider, TableInput, TabularQueryProvider, TabularQueryRequest, TabularQuerySource,
 };
 use fs2rust_mcp::{
-    SuiteWiring, build_fs2rust_registry, build_suite_wiring, build_synthetic_suite_wiring, print_tools_manifest_json,
-    registry_from_wiring, serve_mcp_stdio,
+    SuiteWiring, build_suite_wiring, build_synthetic_suite_wiring, print_tools_manifest_json, registry_from_wiring,
+    serve_mcp_stdio,
 };
 use fs2rust_ntfs::{
     AlternateStreamConfig, AlternateStreamViewProvider, AppReadWriteConfig, AppReadWriteCounterProvider,
@@ -45,6 +45,10 @@ pub struct Cli {
     /// Allow mutating ActionCommands (required with --confirm-destructive)
     #[arg(short = 'y', long, global = true)]
     pub allow_mutating: bool,
+
+    /// Permit dry-run previews of mutating actions while blocking live mutations (overrides -y/--allow-mutating)
+    #[arg(long, global = true)]
+    pub dry_run_only: bool,
 
     /// Explicit destructive confirmation required by MCP/action policy gates
     #[arg(long, global = true)]
@@ -543,31 +547,15 @@ fn emit_action_result(cli: &Cli, val: &Value) -> Result<()> {
 }
 
 fn dispatch_gated_action(cli: &Cli, wiring: SuiteWiring, action_id: &str, mut args: Value) -> Result<()> {
-    if cli.dry_run {
-        let cmd = wiring
-            .actions
-            .iter()
-            .find(|a| a.command_id() == action_id)
-            .with_context(|| format!("unknown action '{action_id}'"))?;
-        let res = cmd
-            .execute(&args, true)
-            .map_err(|e| anyhow::anyhow!("action dry-run error: {e}"))?;
-        return emit_action_result(cli, &res);
-    }
-
-    if !cli.allow_mutating {
-        bail!(
-            "policy denied (-32003): mutating action '{action_id}' requires --allow-mutating (-y) and --confirm-destructive (or --dry-run)"
-        );
-    }
-    if !cli.confirm_destructive {
-        bail!("policy denied (-32003): mutating action '{action_id}' requires --confirm-destructive");
-    }
-
-    let reg = registry_from_wiring(PolicyMode::AllowMutating, wiring);
+    let args_dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let effective_dry_run = cli.dry_run || args_dry_run;
+    let policy = PolicyMode::from_flags(cli.allow_mutating, cli.dry_run_only || cli.dry_run);
+    let reg = registry_from_wiring(policy, wiring);
     if let Some(obj) = args.as_object_mut() {
-        obj.insert("confirm_destructive".to_string(), Value::Bool(true));
-        obj.insert("dry_run".to_string(), Value::Bool(false));
+        obj.insert("dry_run".to_string(), Value::Bool(effective_dry_run));
+        if cli.confirm_destructive {
+            obj.insert("confirm_destructive".to_string(), Value::Bool(true));
+        }
     }
     match reg.dispatch(action_id, &args) {
         Ok(res) => emit_action_result(cli, &res),
@@ -1098,11 +1086,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
         Commands::Data { sub } => run_data(&cli, sub),
         Commands::Mcp(args) => {
             let allow = cli.allow_mutating || args.allow_mutating;
-            let policy = if allow {
-                PolicyMode::AllowMutating
-            } else {
-                PolicyMode::ReadOnlyOnly
-            };
+            let policy = PolicyMode::from_flags(allow, cli.dry_run_only);
             if args.tools {
                 println!("{}", print_tools_manifest_json(policy, cli.offline, Vec::new())?);
                 return Ok(());
@@ -1180,6 +1164,5 @@ pub fn run_from_env() -> Result<()> {
     let _ = ctrlc::set_handler(|| {
         std::process::exit(130);
     });
-    let _ = build_fs2rust_registry(PolicyMode::ReadOnlyOnly, cli.offline, Vec::new());
     run_cli(cli)
 }

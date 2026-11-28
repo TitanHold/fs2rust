@@ -898,7 +898,9 @@ pub fn decode_html_entities(s: &str) -> String {
                 }
             }
         }
-        let ch = s[pos..].chars().next().unwrap();
+        let Some(ch) = s[pos..].chars().next() else {
+            break;
+        };
         out.push(ch);
         pos += ch.len_utf8();
     }

@@ -2,13 +2,14 @@ use chrono::{DateTime, Utc};
 use fs2rust_core::{
     FileSystemOps, FsError, OsFileSystem, PolicyContext, datetime_to_windows_filetime, windows_filetime_to_datetime,
 };
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1316,6 +1317,7 @@ impl TableProvider for ShortcutsProvider {
 pub struct ShortcutsFixAction {
     backend: Arc<dyn FileSystemOps>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl ShortcutsFixAction {
@@ -1323,11 +1325,17 @@ impl ShortcutsFixAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -1380,6 +1388,25 @@ impl ActionCommand for ShortcutsFixAction {
         let updated = parsed.with_updated_target(new_target, new_working_dir, new_arguments);
         let serialized = updated.to_bytes().map_err(McpToolError::from)?;
 
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            shortcut_path_str,
+            json!({
+                "shortcut_path": shortcut_path_str,
+                "old_target": old_resolved.target_path,
+                "old_working_dir": parsed.string_data.working_dir,
+                "old_arguments": parsed.string_data.cmd_args,
+                "original_bytes_len": bytes.len(),
+                "original_sha256": hex::encode(Sha256::digest(&bytes)),
+                "original_bytes_hex": hex::encode(&bytes),
+            }),
+            format!(
+                "Write original_bytes_hex back to '{shortcut_path_str}' or call shortcuts_fix_target with new_target='{}'",
+                old_resolved.target_path
+            ),
+            true,
+        );
+
         if dry_run {
             return Ok(json!({
                 "mode": "dry_run",
@@ -1387,12 +1414,14 @@ impl ActionCommand for ShortcutsFixAction {
                 "old_target": old_resolved.target_path,
                 "new_target": new_target,
                 "new_bytes_len": serialized.len(),
+                "rollback_snapshot": snapshot,
             }));
         }
 
         self.backend
             .write_bytes(shortcut_path, &serialized)
             .map_err(McpToolError::from)?;
+        let recorded = self.rollback_store.record(snapshot)?;
 
         Ok(json!({
             "mode": "applied",
@@ -1400,6 +1429,7 @@ impl ActionCommand for ShortcutsFixAction {
             "old_target": old_resolved.target_path,
             "new_target": new_target,
             "bytes_written": serialized.len(),
+            "rollback_snapshot": recorded,
         }))
     }
 }
@@ -1408,6 +1438,7 @@ impl ActionCommand for ShortcutsFixAction {
 pub struct ShortcutsDeleteAction {
     backend: Arc<dyn FileSystemOps>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl ShortcutsDeleteAction {
@@ -1415,11 +1446,17 @@ impl ShortcutsDeleteAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -1469,11 +1506,18 @@ impl ActionCommand for ShortcutsDeleteAction {
             target_paths.push(p_str);
         }
 
-        let mut deleted = 0usize;
-        let mut skipped = 0usize;
-        let mut results = Vec::with_capacity(target_paths.len());
+        struct PlannedShortcutDelete<'a> {
+            path_str: &'a str,
+            target_path: String,
+            target_exists: bool,
+            skip_valid: bool,
+            bytes_len: usize,
+            sha256: String,
+            bytes_hex: String,
+        }
 
-        for p_str in target_paths {
+        let mut planned = Vec::with_capacity(target_paths.len());
+        for p_str in &target_paths {
             let path = Path::new(p_str);
             let bytes = self.backend.read_bytes(path).map_err(McpToolError::from)?;
             let parsed = ShellLinkFile::parse(&bytes).map_err(McpToolError::from)?;
@@ -1485,41 +1529,98 @@ impl ActionCommand for ShortcutsDeleteAction {
             } else {
                 self.backend.exists(Path::new(&resolved.target_path))
             };
+            let skip_valid = only_if_broken && target_exists;
+            let (bytes_len, sha256, bytes_hex) = if skip_valid {
+                (bytes.len(), String::new(), String::new())
+            } else {
+                (bytes.len(), hex::encode(Sha256::digest(&bytes)), hex::encode(&bytes))
+            };
+            planned.push(PlannedShortcutDelete {
+                path_str: p_str,
+                target_path: resolved.target_path,
+                target_exists,
+                skip_valid,
+                bytes_len,
+                sha256,
+                bytes_hex,
+            });
+        }
 
-            if only_if_broken && target_exists {
+        let before_deleted: Vec<Value> = planned
+            .iter()
+            .filter(|p| !p.skip_valid)
+            .map(|p| {
+                json!({
+                    "shortcut_path": p.path_str,
+                    "target_path": p.target_path,
+                    "target_exists": p.target_exists,
+                    "original_bytes_len": p.bytes_len,
+                    "original_sha256": p.sha256,
+                    "original_bytes_hex": p.bytes_hex,
+                })
+            })
+            .collect();
+        let target_label = if target_paths.len() == 1 {
+            target_paths[0].to_string()
+        } else {
+            format!("{} shortcuts", target_paths.len())
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            target_label,
+            json!({ "shortcuts": before_deleted }),
+            "Recreate deleted .lnk file(s) from original_bytes_hex in before_state.shortcuts",
+            true,
+        );
+
+        let mut deleted = 0usize;
+        let mut skipped = 0usize;
+        let mut results = Vec::with_capacity(planned.len());
+
+        for item in &planned {
+            if item.skip_valid {
                 skipped += 1;
                 results.push(json!({
-                    "shortcut_path": p_str,
+                    "shortcut_path": item.path_str,
                     "action": "skipped_valid_target",
-                    "target_path": resolved.target_path,
+                    "target_path": item.target_path,
                 }));
                 continue;
             }
 
             if dry_run {
                 results.push(json!({
-                    "shortcut_path": p_str,
+                    "shortcut_path": item.path_str,
                     "action": "would_delete",
-                    "target_path": resolved.target_path,
-                    "target_exists": target_exists,
+                    "target_path": item.target_path,
+                    "target_exists": item.target_exists,
                 }));
                 continue;
             }
 
-            self.backend.remove_file(path).map_err(McpToolError::from)?;
+            self.backend
+                .remove_file(Path::new(item.path_str))
+                .map_err(McpToolError::from)?;
             deleted += 1;
             results.push(json!({
-                "shortcut_path": p_str,
+                "shortcut_path": item.path_str,
                 "action": "deleted",
-                "target_path": resolved.target_path,
+                "target_path": item.target_path,
             }));
         }
+
+        let rollback_snapshot = if dry_run {
+            snapshot
+        } else {
+            self.rollback_store.record(snapshot)?
+        };
 
         Ok(json!({
             "mode": if dry_run { "dry_run" } else { "applied" },
             "deleted": deleted,
             "skipped": skipped,
             "results": results,
+            "rollback_snapshot": rollback_snapshot,
         }))
     }
 }

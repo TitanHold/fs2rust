@@ -16,6 +16,9 @@ struct Args {
     /// Enable mutating ActionCommands (still requires confirm_destructive=true)
     #[arg(long)]
     allow_mutating: bool,
+    /// Allow dry_run=true previews of mutating actions while blocking live mutations (overrides --allow-mutating)
+    #[arg(long)]
+    dry_run_only: bool,
     /// Use offline synthetic backends and sample fixtures
     #[arg(long)]
     offline: bool,
@@ -30,11 +33,7 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_logging(args.verbose);
-    let policy = if args.allow_mutating {
-        PolicyMode::AllowMutating
-    } else {
-        PolicyMode::ReadOnlyOnly
-    };
+    let policy = PolicyMode::from_flags(args.allow_mutating, args.dry_run_only);
     if args.tools {
         println!("{}", print_tools_manifest_json(policy, args.offline, args.roots)?);
         return Ok(());

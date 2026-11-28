@@ -186,7 +186,7 @@ fn cli_policy_gates_dry_run_and_tempdir_mutations_work() {
     let err2 = run_cli(half).unwrap_err();
     assert!(err2.to_string().contains("-32003"), "unexpected err2: {err2}");
 
-    // 3. --dry-run succeeds with zero side effects
+    // 3. --dry-run succeeds with zero side effects and returns rollback_snapshot preview
     let dry_out = tmp.path().join("dry.json");
     let dry = Cli::try_parse_from([
         "fs2rust",
@@ -202,7 +202,27 @@ fn cli_policy_gates_dry_run_and_tempdir_mutations_work() {
     run_cli(dry).unwrap();
     let dry_val: Value = serde_json::from_str(&fs::read_to_string(&dry_out).unwrap()).unwrap();
     assert_eq!(dry_val["mode"], json!("dry_run"));
+    assert!(dry_val.get("rollback_snapshot").is_some());
     assert!(lnk_file.is_file(), "dry-run must not delete .lnk file");
+
+    // 3b. --dry-run-only overrides -y --confirm-destructive when --dry-run is not set (-32003)
+    let dry_only_blocked = Cli::try_parse_from([
+        "fs2rust",
+        "--dry-run-only",
+        "-y",
+        "--confirm-destructive",
+        "search",
+        "shortcuts",
+        "--delete",
+        lnk_file.to_str().unwrap(),
+    ])
+    .unwrap();
+    let err_dry_only = run_cli(dry_only_blocked).unwrap_err();
+    assert!(
+        err_dry_only.to_string().contains("-32003"),
+        "expected -32003 under --dry-run-only, got: {err_dry_only}"
+    );
+    assert!(lnk_file.is_file(), "--dry-run-only must not delete .lnk file");
 
     // 4. -y --confirm-destructive mutates tempdir target_file and deletes broken.lnk
     let apply_out = tmp.path().join("apply.json");

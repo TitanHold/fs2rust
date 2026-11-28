@@ -3,7 +3,7 @@
 use crate::backend::NtfsBackend;
 use crate::bin_util::{decode_utf16le, read_u8, read_u16_le, read_u32_le, read_u64_le};
 use fs2rust_core::{FsError, PolicyContext};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -423,6 +423,7 @@ impl TableProvider for AlternateStreamViewProvider {
 pub struct AlternateStreamDeleteAction {
     backend: Arc<dyn NtfsBackend>,
     policy: PolicyContext,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl AlternateStreamDeleteAction {
@@ -430,11 +431,17 @@ impl AlternateStreamDeleteAction {
         Self {
             backend,
             policy: PolicyContext::default(),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
     pub fn with_policy(mut self, policy: PolicyContext) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
         self
     }
 }
@@ -481,6 +488,28 @@ impl ActionCommand for AlternateStreamDeleteAction {
             .check_path_allowed(Path::new(&full_stream))
             .map_err(McpToolError::from)?;
 
+        let existing = self
+            .backend
+            .enumerate_ads(std::slice::from_ref(&host_path), false, false)
+            .ok()
+            .and_then(|entries| {
+                entries.into_iter().find(|e| {
+                    e.full_stream_path.eq_ignore_ascii_case(&full_stream)
+                        || e.stream_name.eq_ignore_ascii_case(&norm_stream)
+                })
+            });
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            &full_stream,
+            json!({
+                "file_path": file_path,
+                "stream_name": norm_stream,
+                "full_stream_path": full_stream,
+                "existing_stream": existing,
+            }),
+            "Deleting an NTFS Alternate Data Stream is irreversible unless restored from backup",
+        );
+
         if dry_run {
             return Ok(json!({
                 "mode": "dry_run",
@@ -488,6 +517,7 @@ impl ActionCommand for AlternateStreamDeleteAction {
                 "stream_name": norm_stream,
                 "full_stream_path": full_stream,
                 "deleted": false,
+                "rollback_snapshot": snapshot,
             }));
         }
 
@@ -503,6 +533,7 @@ impl ActionCommand for AlternateStreamDeleteAction {
         }
 
         self.backend.delete_ads(&full_stream).map_err(McpToolError::from)?;
+        let recorded = self.rollback_store.record(snapshot)?;
 
         Ok(json!({
             "mode": "applied",
@@ -510,6 +541,7 @@ impl ActionCommand for AlternateStreamDeleteAction {
             "stream_name": norm_stream,
             "full_stream_path": full_stream,
             "deleted": true,
+            "rollback_snapshot": recorded,
         }))
     }
 }
