@@ -193,6 +193,7 @@ pub fn resolve_thread_count(cfg: &FsConfig) -> usize {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 #[deny(unsafe_op_in_unsafe_fn)]
 mod os_win32 {
     use crate::error::FsError;

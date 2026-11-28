@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod app_io;
@@ -9,6 +10,7 @@ pub mod drive_letter;
 pub mod etw_file;
 pub mod folder_changes;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod live_win32;
 pub mod mft_ads;
 pub mod ntstatus;
