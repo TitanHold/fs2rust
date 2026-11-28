@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to `fs2rust` will be documented in this file.
+Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+
+## [Unreleased]
+
+### Added & Changed
+- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
 
 ## [0.1.0] - 2026-11-24
 ### Added

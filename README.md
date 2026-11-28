@@ -3,7 +3,7 @@
 Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/fs2rust/**](https://guap.ca/fs2rust/) • [**Project Wiki**](https://github.com/adpaolucci/fs2rust/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.88%2B)-orange.svg)](Cargo.toml)
+[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
 [![Workspace: 9 Crates](https://img.shields.io/badge/Workspace-9%20Crates-emerald.svg)](Cargo.toml)
 [![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/fs2rust-win32)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/fs2rust-mcp)
@@ -34,7 +34,7 @@ Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packa
 
 ```text
 fs2rust/
-├── Cargo.toml                  # 9-crate workspace (Edition 2024, MSRV 1.88, Apache-2.0)
+├── Cargo.toml                  # 9-crate workspace (Edition 2024, MSRV 1.89, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & advisory policy
 ├── mcp.json / smithery.yaml    # Standard MCP & Smithery manifests (32 endpoints)
 ├── metadata.json               # Machine-readable 24-tool manifest
