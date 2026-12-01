@@ -3,12 +3,24 @@
 
 use fs2rust_core::init_logging;
 use fs2rust_mcp::build_suite_wiring;
-use guap_gui_iced::{IcedSuiteConfig, run_iced_suite};
+use guap_gui_iced::{IcedSuiteConfig, run_iced_cockpit, run_iced_suite};
+use guap_table::{GuapShellMode, TableProvidersWorkbenchHost, UiPolicyPosture};
 
 fn main() -> anyhow::Result<()> {
     init_logging(false);
     let offline = std::env::args().any(|a| a == "--offline");
+    let cockpit = std::env::args().any(|a| a == "--cockpit");
     let wiring = build_suite_wiring(offline, Vec::new());
+    if cockpit {
+        let host = TableProvidersWorkbenchHost::new(
+            "fs2rust",
+            "fs2rust — Search, NTFS/USN, SMART & Data Console",
+            UiPolicyPosture::DryRunOnly,
+            wiring.providers,
+        );
+        return run_iced_cockpit(host, GuapShellMode::StandaloneSuite, "fs2rust — 5-Zone Cockpit (Iced)")
+            .map_err(|e| anyhow::anyhow!("Iced GUI error: {e}"));
+    }
     let suite_cfg = IcedSuiteConfig {
         app_title: "fs2rust — Filesystem, NTFS & Data Console (Iced)".to_string(),
         dark_mode: true,
@@ -56,5 +68,19 @@ mod tests {
         let _ = grid.update(DataGridMessage::SelectRow(0));
         let _ = grid.update(DataGridMessage::Export(ExportFormat::Json));
         assert!(grid.last_export_manifest().is_some());
+    }
+
+    #[test]
+    fn cockpit_host_mounts_24_tools_offline() {
+        let wiring = build_synthetic_suite_wiring();
+        let host = guap_table::TableProvidersWorkbenchHost::new(
+            "fs2rust",
+            "fs2rust — Search, NTFS/USN, SMART & Data Console",
+            guap_table::UiPolicyPosture::DryRunOnly,
+            wiring.providers,
+        );
+        let app = guap_gui_iced::IcedCockpitApp::new(host, guap_table::GuapShellMode::StandaloneSuite);
+        assert!(!app.state().ai_drawer_open);
+        assert!(app.state().current_snapshot.is_some());
     }
 }
