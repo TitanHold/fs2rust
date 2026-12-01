@@ -347,6 +347,106 @@ impl ActionCommand for DriveLetterAssignAction {
             "rollback_snapshot": recorded,
         }))
     }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let mount_raw = snapshot
+            .before_state
+            .get("mount_point")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.mount_point".to_string()))?;
+        let mount_point = ensure_trailing_backslash(mount_raw);
+        self.policy
+            .check_path_allowed(Path::new(&mount_point))
+            .map_err(McpToolError::from)?;
+
+        let previous_mapping: Option<DriveLetterEntry> = match snapshot.before_state.get("previous_mapping") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone())
+                    .map_err(|e| McpToolError::InvalidParams(format!("invalid previous_mapping in snapshot: {e}")))?,
+            ),
+        };
+        if let Some(prev) = &previous_mapping
+            && prev.volume_guid.trim().is_empty()
+        {
+            return Err(McpToolError::InvalidParams(
+                "previous_mapping.volume_guid is empty; cannot restore previous mapping".to_string(),
+            ));
+        }
+
+        let current = self.backend.list_drive_letters().ok().and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.drive_letter.eq_ignore_ascii_case(&mount_point))
+        });
+        let operation = if previous_mapping.is_some() {
+            "restore_previous_mapping"
+        } else {
+            "remove_assigned_mount_point"
+        };
+
+        if dry_run {
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "mount_point": mount_point,
+                "operation": operation,
+                "current_mapping": current,
+                "previous_mapping": previous_mapping,
+            }));
+        }
+
+        if let Some(prev) = previous_mapping {
+            if current.is_some() {
+                self.backend
+                    .delete_volume_mount_point(&mount_point)
+                    .map_err(McpToolError::from)?;
+            } else {
+                let _ = self.backend.delete_volume_mount_point(&mount_point);
+            }
+            self.backend
+                .set_volume_mount_point(&mount_point, &prev.volume_guid)
+                .map_err(McpToolError::from)?;
+            Ok(json!({
+                "mode": "rolled_back",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "mount_point": mount_point,
+                "operation": operation,
+                "restored_volume_guid": prev.volume_guid,
+            }))
+        } else {
+            self.backend
+                .delete_volume_mount_point(&mount_point)
+                .map_err(McpToolError::from)?;
+            Ok(json!({
+                "mode": "rolled_back",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "mount_point": mount_point,
+                "operation": operation,
+                "restored_volume_guid": Value::Null,
+            }))
+        }
+    }
 }
 
 /// Mutating `ActionCommand` removing a drive letter / mount point (`DeleteVolumeMountPointW`).
@@ -424,6 +524,7 @@ impl ActionCommand for DriveLetterRemoveAction {
                 )
             })
             .unwrap_or_else(|| format!("Re-assign volume GUID to '{mount_point}' via drive_letter_assign"));
+        let restorable = existing.as_ref().is_some_and(|e| !e.volume_guid.is_empty());
         let snapshot = RollbackSnapshot::new(
             self.command_id(),
             &mount_point,
@@ -432,7 +533,7 @@ impl ActionCommand for DriveLetterRemoveAction {
                 "previous_mapping": existing,
             }),
             restore_hint,
-            true,
+            restorable,
         );
 
         if dry_run {
@@ -455,6 +556,82 @@ impl ActionCommand for DriveLetterRemoveAction {
             "action": "remove",
             "mount_point": mount_point,
             "rollback_snapshot": recorded,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let mount_raw = snapshot
+            .before_state
+            .get("mount_point")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.mount_point".to_string()))?;
+        let mount_point = ensure_trailing_backslash(mount_raw);
+        self.policy
+            .check_path_allowed(Path::new(&mount_point))
+            .map_err(McpToolError::from)?;
+
+        let previous_mapping: Option<DriveLetterEntry> = match snapshot.before_state.get("previous_mapping") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone())
+                    .map_err(|e| McpToolError::InvalidParams(format!("invalid previous_mapping in snapshot: {e}")))?,
+            ),
+        };
+        let prev = previous_mapping.ok_or_else(|| {
+            McpToolError::InvalidParams(
+                "snapshot before_state.previous_mapping is null; cannot restore drive letter".to_string(),
+            )
+        })?;
+        if prev.volume_guid.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "previous_mapping.volume_guid is empty; cannot restore drive letter".to_string(),
+            ));
+        }
+
+        let current = self.backend.list_drive_letters().ok().and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.drive_letter.eq_ignore_ascii_case(&mount_point))
+        });
+
+        if dry_run {
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "mount_point": mount_point,
+                "current_mapping": current,
+                "restore_volume_guid": prev.volume_guid,
+            }));
+        }
+
+        self.backend
+            .set_volume_mount_point(&mount_point, &prev.volume_guid)
+            .map_err(McpToolError::from)?;
+
+        Ok(json!({
+            "mode": "rolled_back",
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "mount_point": mount_point,
+            "restored_volume_guid": prev.volume_guid,
         }))
     }
 }

@@ -1764,6 +1764,29 @@ pub fn set_file_property(file_path: &Path, canonical_name: &str, value: &str) ->
     })
 }
 
+pub fn clear_file_property(file_path: &Path, canonical_name: &str) -> Result<(), FsError> {
+    let _com = ComApartmentGuard::init()?;
+    let clean_path = canonicalize_for_shell(file_path)?;
+    let path_w = HSTRING::from(&clean_path);
+    let name_w = HSTRING::from(canonical_name);
+
+    let mut key = PROPERTYKEY::default();
+    unsafe { PSGetPropertyKeyFromName(&name_w, &mut key) }
+        .map_err(|e| FsError::InvalidArgument(format!("unknown property '{canonical_name}': {e}")))?;
+
+    let store: IPropertyStore = unsafe {
+        SHGetPropertyStoreFromParsingName::<_, Option<&IBindCtx>, IPropertyStore>(&path_w, None, GPS_READWRITE)
+    }
+    .map_err(|e| map_windows_core_err("SHGetPropertyStoreFromParsingName(GPS_READWRITE)", &e))?;
+
+    // VT_EMPTY clears/removes the property from the store.
+    let empty_pv = OwnedPropVariant(PROPVARIANT::default());
+    unsafe { store.SetValue(&key, &empty_pv.0) }.map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
+    unsafe { store.Commit() }.map_err(|e| map_windows_core_err("IPropertyStore::Commit", &e))?;
+
+    Ok(())
+}
+
 pub fn read_usn_journal(
     device_path: &str,
     start_usn: i64,

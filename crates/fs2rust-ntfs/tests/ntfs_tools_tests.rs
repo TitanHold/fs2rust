@@ -26,6 +26,8 @@ struct MockNtfsBackend {
     mounted: Mutex<Vec<(String, String)>>,
     deleted_ads: Mutex<Vec<String>>,
     set_props: Mutex<Vec<(PathBuf, String, String)>>,
+    cleared_props: Mutex<Vec<(PathBuf, String)>>,
+    prop_overrides: Mutex<HashMap<(PathBuf, String), Option<FilePropertyEntry>>>,
 }
 
 impl MockNtfsBackend {
@@ -34,13 +36,15 @@ impl MockNtfsBackend {
             mounted: Mutex::new(Vec::new()),
             deleted_ads: Mutex::new(Vec::new()),
             set_props: Mutex::new(Vec::new()),
+            cleared_props: Mutex::new(Vec::new()),
+            prop_overrides: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl NtfsBackend for MockNtfsBackend {
     fn list_drive_letters(&self) -> Result<Vec<DriveLetterEntry>, FsError> {
-        Ok(vec![DriveLetterEntry {
+        let mut entries = vec![DriveLetterEntry {
             drive_letter: r"C:\".to_string(),
             drive_type: "Fixed".to_string(),
             volume_guid: r"\\?\Volume{11111111-2222-3333-4444-555555555555}\".to_string(),
@@ -55,19 +59,46 @@ impl NtfsBackend for MockNtfsBackend {
             mounted_device_target: Some(MountedDeviceTarget::GptPartitionGuid {
                 partition_guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
             }),
-        }])
+        }];
+        let mounted = self.mounted.lock().unwrap();
+        for (mp, vol_guid) in mounted.iter() {
+            if mp.eq_ignore_ascii_case(r"C:\") {
+                entries[0].volume_guid = vol_guid.clone();
+            } else {
+                entries.push(DriveLetterEntry {
+                    drive_letter: mp.clone(),
+                    drive_type: "Fixed".to_string(),
+                    volume_guid: vol_guid.clone(),
+                    volume_label: "MockMounted".to_string(),
+                    filesystem: "NTFS".to_string(),
+                    serial_number: "MOCK-0001".to_string(),
+                    total_size: Some(100_000_000_000),
+                    free_space: Some(50_000_000_000),
+                    device_target: r"\Device\HarddiskVolumeMock".to_string(),
+                    partition_scheme: "GPT".to_string(),
+                    connected: true,
+                    mounted_device_target: None,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn set_volume_mount_point(&self, mount_point: &str, volume_guid: &str) -> Result<(), FsError> {
-        self.mounted
-            .lock()
-            .unwrap()
-            .push((mount_point.to_string(), volume_guid.to_string()));
+        let mut mounted = self.mounted.lock().unwrap();
+        if let Some((_, existing_guid)) = mounted.iter_mut().find(|(mp, _)| mp.eq_ignore_ascii_case(mount_point)) {
+            *existing_guid = volume_guid.to_string();
+        } else {
+            mounted.push((mount_point.to_string(), volume_guid.to_string()));
+        }
         Ok(())
     }
 
     fn delete_volume_mount_point(&self, mount_point: &str) -> Result<(), FsError> {
-        self.mounted.lock().unwrap().retain(|(mp, _)| mp != mount_point);
+        self.mounted
+            .lock()
+            .unwrap()
+            .retain(|(mp, _)| !mp.eq_ignore_ascii_case(mount_point));
         Ok(())
     }
 
@@ -157,15 +188,35 @@ impl NtfsBackend for MockNtfsBackend {
     }
 
     fn read_file_properties(&self, file_path: &Path) -> Result<Vec<FilePropertyEntry>, FsError> {
-        Ok(vec![FilePropertyEntry {
-            file_path: file_path.to_string_lossy().to_string(),
-            canonical_name: "System.Title".to_string(),
-            property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
-            display_name: "Title".to_string(),
-            value_type: "VT(31)".to_string(),
-            value: "Sample Title".to_string(),
-            read_only_prop: false,
-        }])
+        let overrides = self.prop_overrides.lock().unwrap();
+        let mut entries = Vec::new();
+        let title_key = (file_path.to_path_buf(), "system.title".to_string());
+        match overrides.get(&title_key) {
+            Some(Some(entry)) => entries.push(entry.clone()),
+            Some(None) => {}
+            None => entries.push(FilePropertyEntry {
+                file_path: file_path.to_string_lossy().to_string(),
+                canonical_name: "System.Title".to_string(),
+                property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
+                display_name: "Title".to_string(),
+                value_type: "VT(31)".to_string(),
+                value: "Sample Title".to_string(),
+                read_only_prop: false,
+            }),
+        }
+        let mut extras: Vec<FilePropertyEntry> = overrides
+            .iter()
+            .filter_map(|((p, k), v)| {
+                if p == file_path && k != "system.title" {
+                    v.clone()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        extras.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+        entries.extend(extras);
+        Ok(entries)
     }
 
     fn set_file_property(
@@ -178,7 +229,7 @@ impl NtfsBackend for MockNtfsBackend {
             .lock()
             .unwrap()
             .push((file_path.to_path_buf(), canonical_name.to_string(), value.to_string()));
-        Ok(FilePropertyEntry {
+        let entry = FilePropertyEntry {
             file_path: file_path.to_string_lossy().to_string(),
             canonical_name: canonical_name.to_string(),
             property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
@@ -186,7 +237,24 @@ impl NtfsBackend for MockNtfsBackend {
             value_type: "VT_LPWSTR".to_string(),
             value: value.to_string(),
             read_only_prop: false,
-        })
+        };
+        self.prop_overrides.lock().unwrap().insert(
+            (file_path.to_path_buf(), canonical_name.to_ascii_lowercase()),
+            Some(entry.clone()),
+        );
+        Ok(entry)
+    }
+
+    fn clear_file_property(&self, file_path: &Path, canonical_name: &str) -> Result<(), FsError> {
+        self.cleared_props
+            .lock()
+            .unwrap()
+            .push((file_path.to_path_buf(), canonical_name.to_string()));
+        self.prop_overrides
+            .lock()
+            .unwrap()
+            .insert((file_path.to_path_buf(), canonical_name.to_ascii_lowercase()), None);
+        Ok(())
     }
 
     fn read_usn_journal(

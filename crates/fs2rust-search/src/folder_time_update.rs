@@ -462,11 +462,11 @@ impl ActionCommand for FolderTimeUpdateAction {
         }
 
         let mut updated = 0usize;
-        let mut failed = 0usize;
         let mut results = Vec::with_capacity(plans.len());
+        let mut applied_indices: Vec<usize> = Vec::new();
 
         // Plans are already ordered bottom-up (post-order).
-        for p in &plans {
+        for (idx, p) in plans.iter().enumerate() {
             if !p.would_update {
                 results.push(json!({
                     "folder_path": p.folder_path.to_string_lossy(),
@@ -483,6 +483,7 @@ impl ActionCommand for FolderTimeUpdateAction {
             match self.backend.set_timestamps(&p.folder_path, &ts) {
                 Ok(()) => {
                     updated += 1;
+                    applied_indices.push(idx);
                     results.push(json!({
                         "folder_path": p.folder_path.to_string_lossy(),
                         "updated": true,
@@ -491,13 +492,35 @@ impl ActionCommand for FolderTimeUpdateAction {
                     }));
                 }
                 Err(err) => {
-                    failed += 1;
-                    results.push(json!({
-                        "folder_path": p.folder_path.to_string_lossy(),
-                        "updated": false,
-                        "status": "Error",
-                        "error": err.to_string(),
-                    }));
+                    let mut reverted = 0usize;
+                    let mut revert_errors = Vec::new();
+                    for &prev_idx in applied_indices.iter().rev() {
+                        let prev = &plans[prev_idx];
+                        let old_ts = FileTimestamps {
+                            created: prev.old_created,
+                            modified: prev.old_modified,
+                            accessed: prev.old_accessed,
+                        };
+                        match self.backend.set_timestamps(&prev.folder_path, &old_ts) {
+                            Ok(()) => reverted += 1,
+                            Err(rev_err) => {
+                                revert_errors.push(format!("{}: {rev_err}", prev.folder_path.display()));
+                            }
+                        }
+                    }
+                    let msg = if revert_errors.is_empty() {
+                        format!(
+                            "folder_time_update_apply failed at '{}' ({err}); reverted {reverted} earlier folder(s) in reverse order",
+                            p.folder_path.display()
+                        )
+                    } else {
+                        format!(
+                            "folder_time_update_apply failed at '{}' ({err}); reverted {reverted} earlier folder(s) with revert errors: {}",
+                            p.folder_path.display(),
+                            revert_errors.join("; ")
+                        )
+                    };
+                    return Err(McpToolError::ExecutionFailed(msg));
                 }
             }
         }
@@ -507,9 +530,118 @@ impl ActionCommand for FolderTimeUpdateAction {
         Ok(json!({
             "mode": "applied",
             "updated": updated,
-            "failed": failed,
+            "failed": 0usize,
             "results": results,
             "rollback_snapshot": recorded,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+
+        fn default_true() -> bool {
+            true
+        }
+
+        #[derive(Deserialize)]
+        struct SnapshotFolder {
+            folder_path: String,
+            #[serde(default)]
+            old_created: Option<DateTime<Utc>>,
+            #[serde(default)]
+            old_modified: Option<DateTime<Utc>>,
+            #[serde(default)]
+            old_accessed: Option<DateTime<Utc>>,
+            #[serde(default = "default_true")]
+            would_update: bool,
+        }
+
+        let folders_val = snapshot
+            .before_state
+            .get("folders")
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.folders".to_string()))?;
+        let folders: Vec<SnapshotFolder> = serde_json::from_value(folders_val.clone())
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid before_state.folders: {e}")))?;
+
+        for f in &folders {
+            self.policy
+                .check_path_allowed(Path::new(&f.folder_path))
+                .map_err(McpToolError::from)?;
+        }
+
+        let mut restore_items = Vec::new();
+        for f in &folders {
+            if !f.would_update {
+                continue;
+            }
+            let current = self.backend.metadata(Path::new(&f.folder_path)).ok();
+            restore_items.push((f, current));
+        }
+
+        if dry_run {
+            let preview: Vec<Value> = restore_items
+                .iter()
+                .map(|(f, current)| {
+                    json!({
+                        "folder_path": f.folder_path,
+                        "restore_modified": f.old_modified,
+                        "restore_created": f.old_created,
+                        "restore_accessed": f.old_accessed,
+                        "current_exists": current.is_some(),
+                        "current_modified": current.as_ref().and_then(|m| m.timestamps.modified),
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "folders_planned": preview.len(),
+                "folders": preview,
+            }));
+        }
+
+        let mut restored = 0usize;
+        let mut results = Vec::with_capacity(restore_items.len());
+        for (f, _) in restore_items.iter().rev() {
+            let old_ts = FileTimestamps {
+                created: f.old_created,
+                modified: f.old_modified,
+                accessed: f.old_accessed,
+            };
+            self.backend
+                .set_timestamps(Path::new(&f.folder_path), &old_ts)
+                .map_err(McpToolError::from)?;
+            restored += 1;
+            results.push(json!({
+                "folder_path": f.folder_path,
+                "status": "Restored",
+                "restored_modified": f.old_modified,
+            }));
+        }
+
+        Ok(json!({
+            "mode": "rolled_back",
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "restored": restored,
+            "results": results,
         }))
     }
 }

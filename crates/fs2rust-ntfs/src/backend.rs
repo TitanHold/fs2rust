@@ -55,6 +55,7 @@ pub trait NtfsBackend: Send + Sync {
         canonical_name: &str,
         value: &str,
     ) -> Result<FilePropertyEntry, FsError>;
+    fn clear_file_property(&self, file_path: &Path, canonical_name: &str) -> Result<(), FsError>;
     fn read_usn_journal(
         &self,
         device_path: &str,
@@ -276,6 +277,20 @@ impl NtfsBackend for LiveNtfsBackend {
         #[cfg(not(windows))]
         {
             let _ = (file_path, canonical_name, value);
+            Err(FsError::Unsupported(
+                "Windows Property System requires Windows".to_string(),
+            ))
+        }
+    }
+
+    fn clear_file_property(&self, file_path: &Path, canonical_name: &str) -> Result<(), FsError> {
+        #[cfg(windows)]
+        {
+            crate::live_win32::clear_file_property(file_path, canonical_name)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (file_path, canonical_name);
             Err(FsError::Unsupported(
                 "Windows Property System requires Windows".to_string(),
             ))

@@ -1,5 +1,7 @@
 use chrono::{TimeZone, Utc};
-use fs2rust_core::{FileAttributes, FileSystemOps, FileTimestamps, MockFileSystem, OsFileSystem, PolicyContext};
+use fs2rust_core::{
+    FileAttributes, FileEntry, FileSystemOps, FileTimestamps, FsError, MockFileSystem, OsFileSystem, PolicyContext,
+};
 use fs2rust_search::bulk_file_time::{
     BulkChangeSpec, BulkFileTimeAction, BulkFileTimePreviewProvider, TimestampChange,
 };
@@ -15,7 +17,7 @@ use fs2rust_search::shortcuts::{
     ShellLinkHeader, ShortcutsConfig, ShortcutsDeleteAction, ShortcutsFixAction, ShortcutsProvider, ShowCommand,
     StringData, extra_sig, link_flags,
 };
-use guap_mcp::{ActionCommand, JsonRpcError, McpServerRegistry, McpToolError, PolicyMode};
+use guap_mcp::{ActionCommand, JsonRpcError, McpServerRegistry, McpToolError, PolicyMode, RollbackStore};
 use guap_table::{CellValue, TableProvider, TableQuery};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1429,4 +1431,268 @@ fn dangling_junctions_are_not_counted_as_files_under_follow_symlinks_true() {
 
     let _ = std::fs::remove_dir(&dangling_sub_link);
     let _ = std::fs::remove_dir(&dangling_root_link);
+}
+
+struct FaultInjectingFs {
+    inner: Arc<MockFileSystem>,
+    fail_remove_on: Option<PathBuf>,
+    fail_set_timestamps_on: Option<PathBuf>,
+}
+
+impl FaultInjectingFs {
+    fn new(inner: Arc<MockFileSystem>) -> Self {
+        Self {
+            inner,
+            fail_remove_on: None,
+            fail_set_timestamps_on: None,
+        }
+    }
+}
+
+impl FileSystemOps for FaultInjectingFs {
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<FileEntry, FsError> {
+        self.inner.metadata(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
+        self.inner.read_dir(path)
+    }
+
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+        self.inner.read_bytes(path)
+    }
+
+    fn read_range(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        self.inner.read_range(path, offset, len)
+    }
+
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        self.inner.write_bytes(path, bytes)
+    }
+
+    fn compressed_size(&self, path: &Path) -> Result<u64, FsError> {
+        self.inner.compressed_size(path)
+    }
+
+    fn set_timestamps(&self, path: &Path, timestamps: &FileTimestamps) -> Result<(), FsError> {
+        if self.fail_set_timestamps_on.as_deref() == Some(path) {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected set_timestamps failure",
+            )));
+        }
+        self.inner.set_timestamps(path, timestamps)
+    }
+
+    fn set_attributes(&self, path: &Path, attrs: &FileAttributes) -> Result<(), FsError> {
+        self.inner.set_attributes(path, attrs)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        if self.fail_remove_on.as_deref() == Some(path) {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected remove_file failure",
+            )));
+        }
+        self.inner.remove_file(path)
+    }
+}
+
+fn make_broken_lnk_bytes(target: &str) -> Vec<u8> {
+    let link = ShellLinkFile {
+        header: ShellLinkHeader::default(),
+        id_list: None,
+        link_info: Some(LinkInfo {
+            flags: 0x01,
+            drive_type: Some(3),
+            drive_serial: Some(1),
+            volume_label: Some(String::new()),
+            local_base_path: Some(target.to_string()),
+            network_share_name: None,
+            common_path_suffix: Some(String::new()),
+        }),
+        string_data: StringData::default(),
+        extra_data: vec![],
+    };
+    link.to_bytes().unwrap()
+}
+
+#[test]
+fn midflight_shortcuts_delete_restores_deleted_files_in_reverse_order_on_failure() {
+    let mock = Arc::new(MockFileSystem::new());
+    let dir = Path::new(r"C:\mid_lnk");
+    let a = Path::new(r"C:\mid_lnk\a.lnk");
+    let b = Path::new(r"C:\mid_lnk\b.lnk");
+    let c = Path::new(r"C:\mid_lnk\c.lnk");
+    mock.insert_dir(dir, FileTimestamps::default(), FileAttributes::default());
+
+    let bytes_a = make_broken_lnk_bytes(r"C:\missing\a.exe");
+    let bytes_b = make_broken_lnk_bytes(r"C:\missing\b.exe");
+    let bytes_c = make_broken_lnk_bytes(r"C:\missing\c.exe");
+    mock.insert_file(a, bytes_a.clone(), FileTimestamps::default(), FileAttributes::default());
+    mock.insert_file(b, bytes_b.clone(), FileTimestamps::default(), FileAttributes::default());
+    mock.insert_file(c, bytes_c.clone(), FileTimestamps::default(), FileAttributes::default());
+
+    let mut fault_fs = FaultInjectingFs::new(Arc::clone(&mock));
+    fault_fs.fail_remove_on = Some(c.to_path_buf());
+    let store = Arc::new(RollbackStore::in_memory());
+    let action = ShortcutsDeleteAction::new(Arc::new(fault_fs)).with_rollback_store(Arc::clone(&store));
+
+    let err = action
+        .execute(
+            &json!({
+                "shortcut_paths": [
+                    r"C:\mid_lnk\a.lnk",
+                    r"C:\mid_lnk\b.lnk",
+                    r"C:\mid_lnk\c.lnk"
+                ],
+                "only_if_broken": true
+            }),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, McpToolError::ExecutionFailed(_)), "got {err:?}");
+    assert!(store.is_empty().unwrap());
+    assert_eq!(mock.read_bytes(a).unwrap(), bytes_a);
+    assert_eq!(mock.read_bytes(b).unwrap(), bytes_b);
+    assert_eq!(mock.read_bytes(c).unwrap(), bytes_c);
+}
+
+#[test]
+fn midflight_bulk_file_time_apply_relocks_readonly_and_reverts_earlier_items_on_failure() {
+    let mock = Arc::new(MockFileSystem::new());
+    let t0 = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
+    let t1 = Utc.with_ymd_and_hms(2023, 6, 1, 0, 0, 0).unwrap();
+    let t_new = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+    let f1 = Path::new(r"C:\mid_bulk\f1.txt");
+    let f2 = Path::new(r"C:\mid_bulk\f2_ro.txt");
+    let f3 = Path::new(r"C:\mid_bulk\f3_fail.txt");
+    let ts0 = FileTimestamps {
+        created: Some(t0),
+        modified: Some(t0),
+        accessed: Some(t0),
+    };
+    let ts1 = FileTimestamps {
+        created: Some(t1),
+        modified: Some(t1),
+        accessed: Some(t1),
+    };
+    let ro_attrs = FileAttributes::from_raw(FileAttributes::READONLY | FileAttributes::ARCHIVE);
+
+    mock.insert_dir(Path::new(r"C:\mid_bulk"), ts0, FileAttributes::default());
+    mock.insert_file(f1, b"1".to_vec(), ts0, FileAttributes::default());
+    mock.insert_file(f2, b"2".to_vec(), ts1, ro_attrs);
+    mock.insert_file(f3, b"3".to_vec(), ts0, ro_attrs);
+
+    let mut fault_fs = FaultInjectingFs::new(Arc::clone(&mock));
+    fault_fs.fail_set_timestamps_on = Some(f3.to_path_buf());
+    let store = Arc::new(RollbackStore::in_memory());
+    let action = BulkFileTimeAction::new(Arc::new(fault_fs)).with_rollback_store(Arc::clone(&store));
+
+    let err = action
+        .execute(
+            &json!({
+                "targets": [r"C:\mid_bulk\f1.txt", r"C:\mid_bulk\f2_ro.txt", r"C:\mid_bulk\f3_fail.txt"],
+                "modified": t_new.to_rfc3339(),
+                "set_attributes": ["H"]
+            }),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, McpToolError::ExecutionFailed(_)), "got {err:?}");
+    assert!(store.is_empty().unwrap());
+
+    // f1 and f2 reverted to pre-call timestamps and attributes; f3 ReadOnly was re-locked
+    let m1 = mock.metadata(f1).unwrap();
+    assert_eq!(m1.timestamps, ts0);
+    assert!(!m1.attributes.hidden);
+
+    let m2 = mock.metadata(f2).unwrap();
+    assert_eq!(m2.timestamps, ts1);
+    assert!(m2.attributes.read_only);
+    assert!(!m2.attributes.hidden);
+
+    let m3 = mock.metadata(f3).unwrap();
+    assert_eq!(m3.timestamps, ts0);
+    assert!(m3.attributes.read_only);
+    assert!(!m3.attributes.hidden);
+}
+
+#[test]
+fn midflight_folder_time_update_apply_reverts_child_folders_when_parent_fails() {
+    let mock = Arc::new(MockFileSystem::new());
+    let t_root = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+    let t_c1 = Utc.with_ymd_and_hms(2021, 2, 2, 0, 0, 0).unwrap();
+    let t_c2 = Utc.with_ymd_and_hms(2022, 3, 3, 0, 0, 0).unwrap();
+    let t_file = Utc.with_ymd_and_hms(2026, 4, 4, 0, 0, 0).unwrap();
+
+    let root = Path::new(r"C:\mid_ftu");
+    let c1 = Path::new(r"C:\mid_ftu\c1");
+    let c2 = Path::new(r"C:\mid_ftu\c2");
+
+    mock.insert_dir(
+        root,
+        FileTimestamps {
+            modified: Some(t_root),
+            ..FileTimestamps::default()
+        },
+        FileAttributes::default(),
+    );
+    mock.insert_dir(
+        c1,
+        FileTimestamps {
+            modified: Some(t_c1),
+            ..FileTimestamps::default()
+        },
+        FileAttributes::default(),
+    );
+    mock.insert_dir(
+        c2,
+        FileTimestamps {
+            modified: Some(t_c2),
+            ..FileTimestamps::default()
+        },
+        FileAttributes::default(),
+    );
+    mock.insert_file(
+        Path::new(r"C:\mid_ftu\c1\a.txt"),
+        b"a".to_vec(),
+        FileTimestamps {
+            modified: Some(t_file),
+            ..FileTimestamps::default()
+        },
+        FileAttributes::default(),
+    );
+    mock.insert_file(
+        Path::new(r"C:\mid_ftu\c2\b.txt"),
+        b"b".to_vec(),
+        FileTimestamps {
+            modified: Some(t_file),
+            ..FileTimestamps::default()
+        },
+        FileAttributes::default(),
+    );
+
+    let mut fault_fs = FaultInjectingFs::new(Arc::clone(&mock));
+    fault_fs.fail_set_timestamps_on = Some(root.to_path_buf());
+    let store = Arc::new(RollbackStore::in_memory());
+    let action = FolderTimeUpdateAction::new(Arc::new(fault_fs)).with_rollback_store(Arc::clone(&store));
+
+    let err = action
+        .execute(
+            &json!({ "root": r"C:\mid_ftu", "source": "newest_file_or_subdir" }),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, McpToolError::ExecutionFailed(_)), "got {err:?}");
+    assert!(store.is_empty().unwrap());
+    assert_eq!(mock.metadata(c1).unwrap().timestamps.modified, Some(t_c1));
+    assert_eq!(mock.metadata(c2).unwrap().timestamps.modified, Some(t_c2));
+    assert_eq!(mock.metadata(root).unwrap().timestamps.modified, Some(t_root));
 }

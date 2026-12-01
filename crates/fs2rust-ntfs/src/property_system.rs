@@ -391,6 +391,11 @@ impl ActionCommand for PropertySystemSetAction {
                 .into_iter()
                 .find(|p| p.canonical_name.eq_ignore_ascii_case(canonical_name))
         });
+        let restore_hint = if existing.is_some() {
+            format!("Restore '{canonical_name}' on '{file_path}' via property_system_set using previous_property.value")
+        } else {
+            format!("Clear newly created '{canonical_name}' on '{file_path}' via clear_file_property")
+        };
         let snapshot = RollbackSnapshot::new(
             self.command_id(),
             format!("{file_path}::{canonical_name}"),
@@ -400,9 +405,7 @@ impl ActionCommand for PropertySystemSetAction {
                 "existed": existing.is_some(),
                 "previous_property": existing,
             }),
-            format!(
-                "Restore '{canonical_name}' on '{file_path}' via property_system_set using previous_property.value"
-            ),
+            restore_hint,
             true,
         );
 
@@ -441,5 +444,118 @@ impl ActionCommand for PropertySystemSetAction {
             "new_value": updated.value,
             "rollback_snapshot": recorded,
         }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let file_path = snapshot
+            .before_state
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.file_path".to_string()))?;
+        let canonical_name = snapshot
+            .before_state
+            .get("canonical_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.canonical_name".to_string()))?;
+        if canonical_name.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "snapshot before_state.canonical_name cannot be empty".to_string(),
+            ));
+        }
+
+        let target = Path::new(file_path);
+        self.policy.check_path_allowed(target).map_err(McpToolError::from)?;
+
+        let previous_property: Option<FilePropertyEntry> = match snapshot.before_state.get("previous_property") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone())
+                    .map_err(|e| McpToolError::InvalidParams(format!("invalid previous_property in snapshot: {e}")))?,
+            ),
+        };
+        let existed = snapshot
+            .before_state
+            .get("existed")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| previous_property.is_some());
+
+        if existed && previous_property.is_none() {
+            return Err(McpToolError::InvalidParams(
+                "snapshot indicates property existed, but previous_property is missing".to_string(),
+            ));
+        }
+
+        let current = self.backend.read_file_properties(target).ok().and_then(|props| {
+            props
+                .into_iter()
+                .find(|p| p.canonical_name.eq_ignore_ascii_case(canonical_name))
+        });
+        let operation = if existed {
+            "restore_previous_value"
+        } else {
+            "clear_created_property"
+        };
+
+        if dry_run {
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "file_path": file_path,
+                "canonical_name": canonical_name,
+                "operation": operation,
+                "current_property": current,
+                "previous_property": previous_property,
+            }));
+        }
+
+        if existed {
+            let prev = previous_property
+                .as_ref()
+                .ok_or_else(|| McpToolError::InvalidParams("missing previous_property".to_string()))?;
+            let restored = self
+                .backend
+                .set_file_property(target, canonical_name, &prev.value)
+                .map_err(McpToolError::from)?;
+            Ok(json!({
+                "mode": "rolled_back",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "file_path": file_path,
+                "canonical_name": restored.canonical_name,
+                "operation": operation,
+                "restored_value": restored.value,
+            }))
+        } else {
+            self.backend
+                .clear_file_property(target, canonical_name)
+                .map_err(McpToolError::from)?;
+            Ok(json!({
+                "mode": "rolled_back",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "file_path": file_path,
+                "canonical_name": canonical_name,
+                "operation": operation,
+                "restored_value": Value::Null,
+            }))
+        }
     }
 }

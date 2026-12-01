@@ -1432,6 +1432,87 @@ impl ActionCommand for ShortcutsFixAction {
             "rollback_snapshot": recorded,
         }))
     }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let shortcut_path_str = snapshot
+            .before_state
+            .get("shortcut_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.shortcut_path".to_string()))?;
+        let original_bytes_hex = snapshot
+            .before_state
+            .get("original_bytes_hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                McpToolError::InvalidParams("snapshot missing before_state.original_bytes_hex".to_string())
+            })?;
+
+        let shortcut_path = Path::new(shortcut_path_str);
+        self.policy
+            .check_path_allowed(shortcut_path)
+            .map_err(McpToolError::from)?;
+
+        let original_bytes = hex::decode(original_bytes_hex)
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid before_state.original_bytes_hex: {e}")))?;
+        if let Some(expected_sha) = snapshot
+            .before_state
+            .get("original_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_sha = hex::encode(Sha256::digest(&original_bytes));
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(McpToolError::InvalidParams(format!(
+                    "original_bytes_hex sha256 mismatch: expected {expected_sha}, got {actual_sha}"
+                )));
+            }
+        }
+
+        let current_bytes = self.backend.read_bytes(shortcut_path).ok();
+        let current_sha256 = current_bytes.as_ref().map(|b| hex::encode(Sha256::digest(b)));
+
+        if dry_run {
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "shortcut_path": shortcut_path_str,
+                "original_bytes_len": original_bytes.len(),
+                "current_exists": current_bytes.is_some(),
+                "current_bytes_len": current_bytes.as_ref().map(Vec::len),
+                "current_sha256": current_sha256,
+            }));
+        }
+
+        self.backend
+            .write_bytes(shortcut_path, &original_bytes)
+            .map_err(McpToolError::from)?;
+
+        Ok(json!({
+            "mode": "rolled_back",
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "shortcut_path": shortcut_path_str,
+            "bytes_written": original_bytes.len(),
+        }))
+    }
 }
 
 /// Mutating `ActionCommand` deleting `.lnk` files (with `only_if_broken` safety guard).
@@ -1576,8 +1657,9 @@ impl ActionCommand for ShortcutsDeleteAction {
         let mut deleted = 0usize;
         let mut skipped = 0usize;
         let mut results = Vec::with_capacity(planned.len());
+        let mut deleted_indices: Vec<usize> = Vec::new();
 
-        for item in &planned {
+        for (idx, item) in planned.iter().enumerate() {
             if item.skip_valid {
                 skipped += 1;
                 results.push(json!({
@@ -1598,10 +1680,35 @@ impl ActionCommand for ShortcutsDeleteAction {
                 continue;
             }
 
-            self.backend
-                .remove_file(Path::new(item.path_str))
-                .map_err(McpToolError::from)?;
+            if let Err(err) = self.backend.remove_file(Path::new(item.path_str)) {
+                let mut restored = 0usize;
+                let mut restore_errors = Vec::new();
+                for &prev_idx in deleted_indices.iter().rev() {
+                    let prev = &planned[prev_idx];
+                    match hex::decode(&prev.bytes_hex) {
+                        Ok(bytes) => match self.backend.write_bytes(Path::new(prev.path_str), &bytes) {
+                            Ok(()) => restored += 1,
+                            Err(w_err) => restore_errors.push(format!("{}: {w_err}", prev.path_str)),
+                        },
+                        Err(h_err) => restore_errors.push(format!("{}: hex decode error: {h_err}", prev.path_str)),
+                    }
+                }
+                let msg = if restore_errors.is_empty() {
+                    format!(
+                        "shortcuts_delete failed at '{}' ({err}); restored {restored} previously deleted shortcut(s) in reverse order",
+                        item.path_str
+                    )
+                } else {
+                    format!(
+                        "shortcuts_delete failed at '{}' ({err}); restored {restored} previously deleted shortcut(s) with restore errors: {}",
+                        item.path_str,
+                        restore_errors.join("; ")
+                    )
+                };
+                return Err(McpToolError::ExecutionFailed(msg));
+            }
             deleted += 1;
+            deleted_indices.push(idx);
             results.push(json!({
                 "shortcut_path": item.path_str,
                 "action": "deleted",
@@ -1621,6 +1728,104 @@ impl ActionCommand for ShortcutsDeleteAction {
             "skipped": skipped,
             "results": results,
             "rollback_snapshot": rollback_snapshot,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct SnapshotShortcut {
+            shortcut_path: String,
+            original_bytes_hex: String,
+            #[serde(default)]
+            original_sha256: Option<String>,
+        }
+
+        let shortcuts_val = snapshot
+            .before_state
+            .get("shortcuts")
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.shortcuts".to_string()))?;
+        let entries: Vec<SnapshotShortcut> = serde_json::from_value(shortcuts_val.clone())
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid before_state.shortcuts: {e}")))?;
+
+        let mut decoded = Vec::with_capacity(entries.len());
+        for entry in entries {
+            self.policy
+                .check_path_allowed(Path::new(&entry.shortcut_path))
+                .map_err(McpToolError::from)?;
+            let bytes = hex::decode(&entry.original_bytes_hex).map_err(|e| {
+                McpToolError::InvalidParams(format!("invalid original_bytes_hex for '{}': {e}", entry.shortcut_path))
+            })?;
+            if let Some(expected_sha) = entry.original_sha256.as_deref().filter(|s| !s.is_empty()) {
+                let actual_sha = hex::encode(Sha256::digest(&bytes));
+                if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                    return Err(McpToolError::InvalidParams(format!(
+                        "original_bytes_hex sha256 mismatch for '{}': expected {expected_sha}, got {actual_sha}",
+                        entry.shortcut_path
+                    )));
+                }
+            }
+            let currently_exists = self.backend.exists(Path::new(&entry.shortcut_path));
+            decoded.push((entry.shortcut_path, bytes, currently_exists));
+        }
+
+        if dry_run {
+            let preview: Vec<Value> = decoded
+                .iter()
+                .map(|(path, bytes, exists)| {
+                    json!({
+                        "shortcut_path": path,
+                        "original_bytes_len": bytes.len(),
+                        "currently_exists": exists,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "planned": preview.len(),
+                "shortcuts": preview,
+            }));
+        }
+
+        let mut restored = 0usize;
+        let mut results = Vec::with_capacity(decoded.len());
+        for (path, bytes, _) in decoded.iter().rev() {
+            self.backend
+                .write_bytes(Path::new(path), bytes)
+                .map_err(McpToolError::from)?;
+            restored += 1;
+            results.push(json!({
+                "shortcut_path": path,
+                "status": "Restored",
+                "bytes_written": bytes.len(),
+            }));
+        }
+
+        Ok(json!({
+            "mode": "rolled_back",
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "restored": restored,
+            "results": results,
         }))
     }
 }

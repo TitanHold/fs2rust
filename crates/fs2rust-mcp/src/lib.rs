@@ -174,6 +174,8 @@ pub struct MockNtfsBackend {
     pub mounted: Mutex<Vec<(String, String)>>,
     pub deleted_ads: Mutex<Vec<String>>,
     pub set_props: Mutex<Vec<(PathBuf, String, String)>>,
+    pub cleared_props: Mutex<Vec<(PathBuf, String)>>,
+    prop_overrides: Mutex<HashMap<(PathBuf, String), Option<FilePropertyEntry>>>,
 }
 
 impl MockNtfsBackend {
@@ -188,7 +190,7 @@ impl MockNtfsBackend {
 
 impl NtfsBackend for MockNtfsBackend {
     fn list_drive_letters(&self) -> Result<Vec<DriveLetterEntry>, FsError> {
-        Ok(vec![DriveLetterEntry {
+        let mut entries = vec![DriveLetterEntry {
             drive_letter: r"C:\".to_string(),
             drive_type: "Fixed".to_string(),
             volume_guid: r"\\?\Volume{11111111-2222-3333-4444-555555555555}\".to_string(),
@@ -203,14 +205,38 @@ impl NtfsBackend for MockNtfsBackend {
             mounted_device_target: Some(MountedDeviceTarget::GptPartitionGuid {
                 partition_guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
             }),
-        }])
+        }];
+        let mounted = self.mounted.lock().unwrap_or_else(|e| e.into_inner());
+        for (mp, vol_guid) in mounted.iter() {
+            if mp.eq_ignore_ascii_case(r"C:\") {
+                entries[0].volume_guid = vol_guid.clone();
+            } else {
+                entries.push(DriveLetterEntry {
+                    drive_letter: mp.clone(),
+                    drive_type: "Fixed".to_string(),
+                    volume_guid: vol_guid.clone(),
+                    volume_label: "MockMounted".to_string(),
+                    filesystem: "NTFS".to_string(),
+                    serial_number: "MOCK-0001".to_string(),
+                    total_size: Some(100_000_000_000),
+                    free_space: Some(50_000_000_000),
+                    device_target: r"\Device\HarddiskVolumeMock".to_string(),
+                    partition_scheme: "GPT".to_string(),
+                    connected: true,
+                    mounted_device_target: None,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn set_volume_mount_point(&self, mount_point: &str, volume_guid: &str) -> Result<(), FsError> {
-        self.mounted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((mount_point.to_string(), volume_guid.to_string()));
+        let mut mounted = self.mounted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing_guid)) = mounted.iter_mut().find(|(mp, _)| mp.eq_ignore_ascii_case(mount_point)) {
+            *existing_guid = volume_guid.to_string();
+        } else {
+            mounted.push((mount_point.to_string(), volume_guid.to_string()));
+        }
         Ok(())
     }
 
@@ -218,7 +244,7 @@ impl NtfsBackend for MockNtfsBackend {
         self.mounted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(mp, _)| mp != mount_point);
+            .retain(|(mp, _)| !mp.eq_ignore_ascii_case(mount_point));
         Ok(())
     }
 
@@ -374,15 +400,35 @@ impl NtfsBackend for MockNtfsBackend {
     }
 
     fn read_file_properties(&self, file_path: &Path) -> Result<Vec<FilePropertyEntry>, FsError> {
-        Ok(vec![FilePropertyEntry {
-            file_path: file_path.to_string_lossy().into_owned(),
-            canonical_name: "System.Title".to_string(),
-            property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
-            display_name: "Title".to_string(),
-            value_type: "VT_LPWSTR".to_string(),
-            value: "Sample Document".to_string(),
-            read_only_prop: false,
-        }])
+        let overrides = self.prop_overrides.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = Vec::new();
+        let title_key = (file_path.to_path_buf(), "system.title".to_string());
+        match overrides.get(&title_key) {
+            Some(Some(entry)) => entries.push(entry.clone()),
+            Some(None) => {}
+            None => entries.push(FilePropertyEntry {
+                file_path: file_path.to_string_lossy().into_owned(),
+                canonical_name: "System.Title".to_string(),
+                property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
+                display_name: "Title".to_string(),
+                value_type: "VT_LPWSTR".to_string(),
+                value: "Sample Document".to_string(),
+                read_only_prop: false,
+            }),
+        }
+        let mut extras: Vec<FilePropertyEntry> = overrides
+            .iter()
+            .filter_map(|((p, k), v)| {
+                if p == file_path && k != "system.title" {
+                    v.clone()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        extras.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+        entries.extend(extras);
+        Ok(entries)
     }
 
     fn set_file_property(
@@ -396,7 +442,7 @@ impl NtfsBackend for MockNtfsBackend {
             canonical_name.to_string(),
             value.to_string(),
         ));
-        Ok(FilePropertyEntry {
+        let entry = FilePropertyEntry {
             file_path: file_path.to_string_lossy().into_owned(),
             canonical_name: canonical_name.to_string(),
             property_key: "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2".to_string(),
@@ -404,7 +450,24 @@ impl NtfsBackend for MockNtfsBackend {
             value_type: "VT_LPWSTR".to_string(),
             value: value.to_string(),
             read_only_prop: false,
-        })
+        };
+        self.prop_overrides.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            (file_path.to_path_buf(), canonical_name.to_ascii_lowercase()),
+            Some(entry.clone()),
+        );
+        Ok(entry)
+    }
+
+    fn clear_file_property(&self, file_path: &Path, canonical_name: &str) -> Result<(), FsError> {
+        self.cleared_props
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((file_path.to_path_buf(), canonical_name.to_string()));
+        self.prop_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((file_path.to_path_buf(), canonical_name.to_ascii_lowercase()), None);
+        Ok(())
     }
 
     fn read_usn_journal(
@@ -581,9 +644,25 @@ fn build_default_data_providers(synthetic: bool) -> Vec<Arc<dyn TableProvider>> 
     providers
 }
 
+pub fn open_rollback_store(rollback_dir: Option<PathBuf>) -> anyhow::Result<Arc<RollbackStore>> {
+    match rollback_dir {
+        Some(dir) => Ok(Arc::new(RollbackStore::with_dir(dir)?)),
+        None => Ok(Arc::new(RollbackStore::in_memory())),
+    }
+}
+
 pub fn build_suite_wiring(offline: bool, roots: Vec<PathBuf>) -> SuiteWiring {
+    build_suite_wiring_with_rollback_store(offline, roots, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn build_suite_wiring_with_rollback_store(
+    offline: bool,
+    roots: Vec<PathBuf>,
+    rollback_store: Arc<RollbackStore>,
+) -> SuiteWiring {
     if offline {
-        return build_synthetic_suite_wiring();
+        let (wiring, _, _) = build_synthetic_suite_wiring_with_mocks_and_store(rollback_store);
+        return wiring;
     }
 
     let default_root = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
@@ -674,7 +753,6 @@ pub fn build_suite_wiring(offline: bool, roots: Vec<PathBuf>) -> SuiteWiring {
     ];
     providers.extend(build_default_data_providers(false));
 
-    let rollback_store = Arc::new(RollbackStore::in_memory());
     let actions: Vec<Arc<dyn ActionCommand>> = vec![
         // fs2rust-search (4)
         Arc::new(BulkFileTimeAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
@@ -717,6 +795,12 @@ pub fn build_synthetic_suite_wiring() -> SuiteWiring {
 }
 
 pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSystem>, Arc<MockNtfsBackend>) {
+    build_synthetic_suite_wiring_with_mocks_and_store(Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn build_synthetic_suite_wiring_with_mocks_and_store(
+    rollback_store: Arc<RollbackStore>,
+) -> (SuiteWiring, Arc<MockFileSystem>, Arc<MockNtfsBackend>) {
     let disk_root = synthetic_search_root();
     let mock_fs = Arc::new(MockFileSystem::new());
     let ts_old = FileTimestamps {
@@ -909,7 +993,6 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
     ];
     providers.extend(build_default_data_providers(true));
 
-    let rollback_store = Arc::new(RollbackStore::in_memory());
     let actions: Vec<Arc<dyn ActionCommand>> = vec![
         // fs2rust-search (4)
         Arc::new(BulkFileTimeAction::new(Arc::clone(&fs_backend)).with_rollback_store(Arc::clone(&rollback_store))),
@@ -961,6 +1044,16 @@ pub fn registry_from_wiring(policy: PolicyMode, wiring: SuiteWiring) -> McpServe
     reg
 }
 
+pub fn build_fs2rust_registry_with_rollback_store(
+    policy: PolicyMode,
+    offline: bool,
+    roots: Vec<PathBuf>,
+    rollback_store: Arc<RollbackStore>,
+) -> McpServerRegistry {
+    let wiring = build_suite_wiring_with_rollback_store(offline, roots, rollback_store);
+    registry_from_wiring(policy, wiring)
+}
+
 pub fn build_fs2rust_registry(policy: PolicyMode, offline: bool, roots: Vec<PathBuf>) -> McpServerRegistry {
     let wiring = build_suite_wiring(offline, roots);
     registry_from_wiring(policy, wiring)
@@ -971,9 +1064,19 @@ pub fn print_tools_manifest_json(policy: PolicyMode, offline: bool, roots: Vec<P
     Ok(serde_json::to_string_pretty(&reg.list_tools())?)
 }
 
-pub fn serve_mcp_stdio(policy: PolicyMode, offline: bool, roots: Vec<PathBuf>) -> anyhow::Result<()> {
-    let reg = build_fs2rust_registry(policy, offline, roots);
+pub fn serve_mcp_stdio_with_rollback_dir(
+    policy: PolicyMode,
+    offline: bool,
+    roots: Vec<PathBuf>,
+    rollback_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let rollback_store = open_rollback_store(rollback_dir)?;
+    let reg = build_fs2rust_registry_with_rollback_store(policy, offline, roots, rollback_store);
     reg.serve_stdio()
+}
+
+pub fn serve_mcp_stdio(policy: PolicyMode, offline: bool, roots: Vec<PathBuf>) -> anyhow::Result<()> {
+    serve_mcp_stdio_with_rollback_dir(policy, offline, roots, None)
 }
 
 #[cfg(test)]
@@ -1254,5 +1357,533 @@ mod tests {
             let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "expected 0700 private tempdir, got {mode:o}");
         }
+    }
+
+    #[test]
+    fn guap_rollback_round_trip_for_all_7_restorable_actions_and_irreversible_checks() {
+        let (wiring, mock_fs, ntfs_mock) = build_synthetic_suite_wiring_with_mocks();
+        let mut reg = registry_from_wiring(PolicyMode::AllowMutating, wiring);
+
+        // Verify initialize advertises capabilities.experimental.guapRollback = true
+        let init_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+            }))
+            .unwrap();
+        assert_eq!(
+            init_resp["result"]["capabilities"]["experimental"]["guapRollback"],
+            json!(true)
+        );
+
+        let call_tool = |reg: &McpServerRegistry, name: &str, args: Value| -> Value {
+            let resp = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .unwrap();
+            assert!(resp.get("error").is_none(), "tools/call({name}) failed: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let call_rollback = |reg: &McpServerRegistry, params: Value| -> Value {
+            reg.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "guap/rollback",
+                "params": params
+            }))
+            .unwrap()
+        };
+
+        let vol_guid_a = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+        let vol_guid_b = r"\\?\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\";
+
+        // 1. drive_letter_assign (unmapped Z:\ -> mount -> dry_run rollback -> live rollback -> unmounted)
+        let assign_body = call_tool(
+            &reg,
+            "drive_letter_assign",
+            json!({ "mount_point": "Z:\\", "volume_guid": vol_guid_a, "confirm_destructive": true }),
+        );
+        let assign_snap = assign_body["rollback_snapshot"].clone();
+        assert_eq!(assign_snap["restorable"], json!(true));
+        assert!(
+            ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .iter()
+                .any(|d| d.drive_letter == "Z:\\")
+        );
+        let rb_dry = call_rollback(&reg, json!({ "snapshot": assign_snap, "dry_run": true }));
+        assert!(rb_dry.get("error").is_none(), "dry_run rollback error: {rb_dry}");
+        assert_eq!(rb_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        assert!(
+            ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .iter()
+                .any(|d| d.drive_letter == "Z:\\"),
+            "dry_run rollback must not mutate state"
+        );
+        let rb_live = call_rollback(
+            &reg,
+            json!({ "snapshot": assign_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(rb_live.get("error").is_none(), "live rollback error: {rb_live}");
+        assert_eq!(rb_live["result"]["structuredContent"]["mode"], json!("rolled_back"));
+        assert!(
+            !ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .iter()
+                .any(|d| d.drive_letter == "Z:\\")
+        );
+
+        // 1b. drive_letter_assign overwriting existing Y:\ mapping -> rollback restores previous vol_guid_a
+        ntfs_mock.set_volume_mount_point("Y:\\", vol_guid_a).unwrap();
+        let reassign_body = call_tool(
+            &reg,
+            "drive_letter_assign",
+            json!({ "mount_point": "Y:\\", "volume_guid": vol_guid_b, "confirm_destructive": true }),
+        );
+        let reassign_snap = reassign_body["rollback_snapshot"].clone();
+        assert_eq!(
+            ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.drive_letter == "Y:\\")
+                .unwrap()
+                .volume_guid,
+            vol_guid_b
+        );
+        let rb_reassign = call_rollback(
+            &reg,
+            json!({ "snapshot": reassign_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(rb_reassign.get("error").is_none(), "reassign rollback: {rb_reassign}");
+        assert_eq!(
+            ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.drive_letter == "Y:\\")
+                .unwrap()
+                .volume_guid,
+            vol_guid_a
+        );
+
+        // 2. drive_letter_remove (Y:\ is mounted -> remove -> dry_run rollback -> live rollback -> remounted)
+        let rem_body = call_tool(
+            &reg,
+            "drive_letter_remove",
+            json!({ "mount_point": "Y:\\", "confirm_destructive": true }),
+        );
+        let rem_snap = rem_body["rollback_snapshot"].clone();
+        assert_eq!(rem_snap["restorable"], json!(true));
+        assert!(
+            !ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .iter()
+                .any(|d| d.drive_letter == "Y:\\")
+        );
+        let rb_rem_dry = call_rollback(&reg, json!({ "snapshot": rem_snap, "dry_run": true }));
+        assert_eq!(rb_rem_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        assert!(
+            !ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .iter()
+                .any(|d| d.drive_letter == "Y:\\")
+        );
+        let rb_rem_live = call_rollback(
+            &reg,
+            json!({ "snapshot": rem_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(
+            rb_rem_live.get("error").is_none(),
+            "remove rollback error: {rb_rem_live}"
+        );
+        assert_eq!(
+            ntfs_mock
+                .list_drive_letters()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.drive_letter == "Y:\\")
+                .unwrap()
+                .volume_guid,
+            vol_guid_a
+        );
+
+        // 2b. drive_letter_remove on unmapped Q:\ -> restorable == false -> -32602
+        let unmapped_rem = call_tool(
+            &reg,
+            "drive_letter_remove",
+            json!({ "mount_point": "Q:\\", "confirm_destructive": true }),
+        );
+        let unmapped_snap = unmapped_rem["rollback_snapshot"].clone();
+        assert_eq!(unmapped_snap["restorable"], json!(false));
+        let unmapped_err = call_rollback(
+            &reg,
+            json!({ "snapshot": unmapped_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(unmapped_err["error"]["code"], json!(-32602));
+
+        // 3a. property_system_set on existing property System.Title -> rollback restores "Sample Document"
+        let prop_existing = call_tool(
+            &reg,
+            "property_system_set",
+            json!({
+                "file_path": "/mock/alpha.txt",
+                "canonical_name": "System.Title",
+                "value": "Changed Title",
+                "confirm_destructive": true
+            }),
+        );
+        let prop_existing_snap = prop_existing["rollback_snapshot"].clone();
+        assert_eq!(prop_existing_snap["before_state"]["existed"], json!(true));
+        let props_mid = ntfs_mock.read_file_properties(Path::new("/mock/alpha.txt")).unwrap();
+        assert_eq!(
+            props_mid
+                .iter()
+                .find(|p| p.canonical_name == "System.Title")
+                .unwrap()
+                .value,
+            "Changed Title"
+        );
+        let rb_prop_dry = call_rollback(&reg, json!({ "snapshot": prop_existing_snap, "dry_run": true }));
+        assert_eq!(rb_prop_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        let rb_prop_live = call_rollback(
+            &reg,
+            json!({ "snapshot": prop_existing_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(
+            rb_prop_live.get("error").is_none(),
+            "prop rollback error: {rb_prop_live}"
+        );
+        let props_restored = ntfs_mock.read_file_properties(Path::new("/mock/alpha.txt")).unwrap();
+        assert_eq!(
+            props_restored
+                .iter()
+                .find(|p| p.canonical_name == "System.Title")
+                .unwrap()
+                .value,
+            "Sample Document"
+        );
+
+        // 3b. property_system_set on absent property System.Comment -> rollback calls clear_file_property
+        let prop_new = call_tool(
+            &reg,
+            "property_system_set",
+            json!({
+                "file_path": "/mock/alpha.txt",
+                "canonical_name": "System.Comment",
+                "value": "New Comment",
+                "confirm_destructive": true
+            }),
+        );
+        let prop_new_snap = prop_new["rollback_snapshot"].clone();
+        assert_eq!(prop_new_snap["before_state"]["existed"], json!(false));
+        assert!(
+            ntfs_mock
+                .read_file_properties(Path::new("/mock/alpha.txt"))
+                .unwrap()
+                .iter()
+                .any(|p| p.canonical_name == "System.Comment")
+        );
+        let rb_prop_new = call_rollback(
+            &reg,
+            json!({ "snapshot": prop_new_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(
+            rb_prop_new.get("error").is_none(),
+            "new prop rollback error: {rb_prop_new}"
+        );
+        assert!(
+            !ntfs_mock
+                .read_file_properties(Path::new("/mock/alpha.txt"))
+                .unwrap()
+                .iter()
+                .any(|p| p.canonical_name == "System.Comment")
+        );
+        assert_eq!(ntfs_mock.cleared_props.lock().unwrap().len(), 1);
+
+        // 4. bulk_file_time_apply (timestamps + ReadOnly + Hidden -> rollback restores baseline)
+        let alpha_before = mock_fs.metadata(Path::new("/mock/alpha.txt")).unwrap();
+        let bulk_body = call_tool(
+            &reg,
+            "bulk_file_time_apply",
+            json!({
+                "targets": ["/mock/alpha.txt"],
+                "modified": "2027-01-01T00:00:00Z",
+                "set_attributes": "RH",
+                "confirm_destructive": true
+            }),
+        );
+        let bulk_snap = bulk_body["rollback_snapshot"].clone();
+        let alpha_after = mock_fs.metadata(Path::new("/mock/alpha.txt")).unwrap();
+        assert!(alpha_after.attributes.read_only);
+        assert!(alpha_after.attributes.hidden);
+        assert_ne!(alpha_after.timestamps.modified, alpha_before.timestamps.modified);
+
+        let rb_bulk_dry = call_rollback(&reg, json!({ "snapshot": bulk_snap, "dry_run": true }));
+        assert_eq!(rb_bulk_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        assert!(
+            mock_fs
+                .metadata(Path::new("/mock/alpha.txt"))
+                .unwrap()
+                .attributes
+                .read_only
+        );
+
+        let rb_bulk_live = call_rollback(
+            &reg,
+            json!({ "snapshot": bulk_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(
+            rb_bulk_live.get("error").is_none(),
+            "bulk rollback error: {rb_bulk_live}"
+        );
+        let alpha_restored = mock_fs.metadata(Path::new("/mock/alpha.txt")).unwrap();
+        assert_eq!(alpha_restored.timestamps, alpha_before.timestamps);
+        assert_eq!(alpha_restored.attributes.to_raw(), alpha_before.attributes.to_raw());
+
+        // 5. folder_time_update_apply
+        let mock_dir_before = mock_fs.metadata(Path::new("/mock")).unwrap();
+        let sub_dir_before = mock_fs.metadata(Path::new("/mock/sub")).unwrap();
+        let ftu_body = call_tool(
+            &reg,
+            "folder_time_update_apply",
+            json!({ "root": "/mock", "source": "newest_file_or_subdir", "confirm_destructive": true }),
+        );
+        let ftu_snap = ftu_body["rollback_snapshot"].clone();
+        assert_ne!(
+            mock_fs.metadata(Path::new("/mock")).unwrap().timestamps.modified,
+            mock_dir_before.timestamps.modified
+        );
+        let rb_ftu_dry = call_rollback(&reg, json!({ "snapshot": ftu_snap, "dry_run": true }));
+        assert_eq!(rb_ftu_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        let rb_ftu_live = call_rollback(
+            &reg,
+            json!({ "snapshot": ftu_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(rb_ftu_live.get("error").is_none(), "ftu rollback error: {rb_ftu_live}");
+        assert_eq!(
+            mock_fs.metadata(Path::new("/mock")).unwrap().timestamps.modified,
+            mock_dir_before.timestamps.modified
+        );
+        assert_eq!(
+            mock_fs.metadata(Path::new("/mock/sub")).unwrap().timestamps.modified,
+            sub_dir_before.timestamps.modified
+        );
+
+        // 6. shortcuts_fix_target
+        let orig_lnk_bytes = mock_fs.read_bytes(Path::new("/mock/broken.lnk")).unwrap();
+        let fix_body = call_tool(
+            &reg,
+            "shortcuts_fix_target",
+            json!({
+                "shortcut_path": "/mock/broken.lnk",
+                "new_target": r"C:\Tools\repaired.exe",
+                "confirm_destructive": true
+            }),
+        );
+        let fix_snap = fix_body["rollback_snapshot"].clone();
+        assert_ne!(
+            mock_fs.read_bytes(Path::new("/mock/broken.lnk")).unwrap(),
+            orig_lnk_bytes
+        );
+        let rb_fix_dry = call_rollback(&reg, json!({ "snapshot": fix_snap, "dry_run": true }));
+        assert_eq!(rb_fix_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        let rb_fix_live = call_rollback(
+            &reg,
+            json!({ "snapshot": fix_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(rb_fix_live.get("error").is_none(), "fix rollback error: {rb_fix_live}");
+        assert_eq!(
+            mock_fs.read_bytes(Path::new("/mock/broken.lnk")).unwrap(),
+            orig_lnk_bytes
+        );
+
+        // 7. shortcuts_delete
+        let del_body = call_tool(
+            &reg,
+            "shortcuts_delete",
+            json!({ "shortcut_paths": ["/mock/broken.lnk"], "only_if_broken": true, "confirm_destructive": true }),
+        );
+        let del_snap = del_body["rollback_snapshot"].clone();
+        assert!(!mock_fs.exists(Path::new("/mock/broken.lnk")));
+        let rb_del_dry = call_rollback(&reg, json!({ "snapshot": del_snap, "dry_run": true }));
+        assert_eq!(rb_del_dry["result"]["structuredContent"]["mode"], json!("dry_run"));
+        assert!(!mock_fs.exists(Path::new("/mock/broken.lnk")));
+        let rb_del_live = call_rollback(
+            &reg,
+            json!({ "snapshot": del_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert!(
+            rb_del_live.get("error").is_none(),
+            "delete rollback error: {rb_del_live}"
+        );
+        assert!(mock_fs.exists(Path::new("/mock/broken.lnk")));
+        assert_eq!(
+            mock_fs.read_bytes(Path::new("/mock/broken.lnk")).unwrap(),
+            orig_lnk_bytes
+        );
+
+        // 8. alternate_stream_delete -> non_restorable -> -32602
+        let ads_body = call_tool(
+            &reg,
+            "alternate_stream_delete",
+            json!({ "file_path": "/mock/alpha.txt", "stream_name": "Zone.Identifier", "confirm_destructive": true }),
+        );
+        let ads_snap = ads_body["rollback_snapshot"].clone();
+        assert_eq!(ads_snap["restorable"], json!(false));
+        let ads_err = call_rollback(
+            &reg,
+            json!({ "snapshot": ads_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(ads_err["error"]["code"], json!(-32602));
+
+        // 9. Unknown action in snapshot -> -32601
+        let mut unknown_snap = del_snap.clone();
+        unknown_snap["action"] = json!("nonexistent_action");
+        let unknown_err = call_rollback(&reg, json!({ "snapshot": unknown_snap, "dry_run": true }));
+        assert_eq!(unknown_err["error"]["code"], json!(-32601));
+
+        // 10. Policy gates on guap/rollback: AllowMutating without confirm_destructive -> -32003
+        let unconfirmed_err = call_rollback(&reg, json!({ "snapshot": del_snap, "dry_run": false }));
+        assert_eq!(unconfirmed_err["error"]["code"], json!(-32003));
+
+        // DryRunOnly allows dry_run=true and blocks dry_run=false with -32003
+        reg.set_policy(PolicyMode::DryRunOnly);
+        let dry_only_ok = call_rollback(&reg, json!({ "snapshot": del_snap, "dry_run": true }));
+        assert!(dry_only_ok.get("error").is_none());
+        let dry_only_block = call_rollback(
+            &reg,
+            json!({ "snapshot": del_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(dry_only_block["error"]["code"], json!(-32003));
+
+        // ReadOnlyOnly & forensic_lock block guap/rollback with -32003
+        reg.set_policy(PolicyMode::ReadOnlyOnly);
+        let ro_block = call_rollback(&reg, json!({ "snapshot": del_snap, "dry_run": true }));
+        assert_eq!(ro_block["error"]["code"], json!(-32003));
+        let ro_non_restorable = call_rollback(&reg, json!({ "snapshot": ads_snap, "dry_run": true }));
+        assert_eq!(ro_non_restorable["error"]["code"], json!(-32003));
+
+        let locked_reg = McpServerRegistry::new(PolicyMode::AllowMutating)
+            .with_forensic_lock(true)
+            .with_protected_roots(vec![PathBuf::from("/mock")]);
+        let lock_block = call_rollback(
+            &locked_reg,
+            json!({ "snapshot": del_snap, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(lock_block["error"]["code"], json!(-32003));
+    }
+
+    #[test]
+    fn rollback_dir_persists_snapshots_to_disk_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_rollback_store(Some(dir.path().to_path_buf())).unwrap();
+        let reg =
+            build_fs2rust_registry_with_rollback_store(PolicyMode::AllowMutating, true, Vec::new(), Arc::clone(&store));
+
+        let resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "drive_letter_assign",
+                    "arguments": {
+                        "mount_point": "Z:\\",
+                        "volume_guid": "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\",
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+        let body: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snap_id = body["rollback_snapshot"]["snapshot_id"].as_str().unwrap();
+
+        let disk_file = dir.path().join(format!("{snap_id}.rollback.json"));
+        assert!(disk_file.is_file(), "expected rollback file at {}", disk_file.display());
+
+        let reloaded = RollbackStore::with_dir(dir.path()).unwrap();
+        let loaded_snap = reloaded.get(snap_id).unwrap().expect("snapshot must reload from disk");
+        assert_eq!(loaded_snap.action, "drive_letter_assign");
+        assert_eq!(loaded_snap.target, "Z:\\");
+    }
+
+    #[test]
+    fn phase1c_schema_validation_accepts_string_and_array_attrs_and_preserves_32003_precedence() {
+        let (wiring, mock_fs, _) = build_synthetic_suite_wiring_with_mocks();
+        let mut reg = registry_from_wiring(PolicyMode::ReadOnlyOnly, wiring);
+
+        // Policy (-32003) fires BEFORE schema (-32602) when required params are missing
+        let policy_first = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "bulk_file_time_apply", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(policy_first["error"]["code"], json!(-32003));
+
+        reg.set_policy(PolicyMode::AllowMutating);
+        // Missing required 'targets' -> -32602
+        let missing_targets = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "bulk_file_time_apply", "arguments": { "dry_run": true } }
+            }))
+            .unwrap();
+        assert_eq!(missing_targets["error"]["code"], json!(-32602));
+
+        // Invalid type for set_attributes -> -32602
+        let bad_attr_type = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bulk_file_time_apply",
+                    "arguments": { "targets": ["/mock/alpha.txt"], "set_attributes": 123, "dry_run": true }
+                }
+            }))
+            .unwrap();
+        assert_eq!(bad_attr_type["error"]["code"], json!(-32602));
+
+        // Flag-string set_attributes ("RH") + array clear_attributes (["A"]) both pass schema and apply cleanly
+        let ok_str = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bulk_file_time_apply",
+                    "arguments": {
+                        "targets": ["/mock/alpha.txt"],
+                        "set_attributes": "RH",
+                        "clear_attributes": ["A"],
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(ok_str.get("error").is_none(), "expected string attrs to pass: {ok_str}");
+        let meta = mock_fs.metadata(Path::new("/mock/alpha.txt")).unwrap();
+        assert!(meta.attributes.read_only);
+        assert!(meta.attributes.hidden);
     }
 }

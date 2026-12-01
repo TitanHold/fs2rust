@@ -688,11 +688,13 @@ fn run_search(cli: &Cli, sub: &SearchSub) -> Result<()> {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| ".".to_string());
-                let payload = json!({
+                let mut payload = json!({
                     "root": root,
                     "source": args.source,
-                    "max_depth": args.max_depth,
                 });
+                if let Some(max_depth) = args.max_depth {
+                    payload["max_depth"] = json!(max_depth);
+                }
                 return dispatch_gated_action(cli, wiring_for_action(), "folder_time_update_apply", payload);
             }
             if cli.offline && args.root.is_none() {

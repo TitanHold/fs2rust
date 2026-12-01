@@ -447,3 +447,57 @@ fn real_fs2rust_binary_e2e_help_tools_exports_and_mcp_stdio() {
     assert_eq!(mut_resps[0]["error"]["code"], json!(-32003));
     assert_eq!(mut_resps[1]["result"]["isError"], json!(false));
 }
+
+#[test]
+fn cli_folder_time_apply_without_max_depth_passes_schema_validation() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("ftu_root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let child_file = sub.join("newest.txt");
+    fs::write(&child_file, b"hello").unwrap();
+
+    let expected_dt = Utc.with_ymd_and_hms(2025, 11, 10, 8, 30, 0).unwrap();
+    let older_dt = Utc.with_ymd_and_hms(2022, 1, 1, 0, 0, 0).unwrap();
+    let os_fs = fs2rust_core::OsFileSystem;
+    use fs2rust_core::FileSystemOps;
+    os_fs
+        .set_timestamps(
+            &child_file,
+            &fs2rust_core::FileTimestamps {
+                modified: Some(expected_dt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    os_fs
+        .set_timestamps(
+            &sub,
+            &fs2rust_core::FileTimestamps {
+                modified: Some(older_dt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let out_json = tmp.path().join("ftu_out.json");
+    let cli = Cli::try_parse_from([
+        "fs2rust",
+        "-y",
+        "--confirm-destructive",
+        "-o",
+        out_json.to_str().unwrap(),
+        "search",
+        "folder-time",
+        "--root",
+        root.to_str().unwrap(),
+        "--apply",
+    ])
+    .unwrap();
+    run_cli(cli).unwrap();
+
+    let body: Value = serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(body["mode"], json!("applied"));
+    let sub_mtime: chrono::DateTime<Utc> = fs::metadata(&sub).unwrap().modified().unwrap().into();
+    assert_eq!(sub_mtime.timestamp(), expected_dt.timestamp());
+}

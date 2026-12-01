@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use fs2rust_core::init_logging;
-use fs2rust_mcp::{print_tools_manifest_json, serve_mcp_stdio};
+use fs2rust_mcp::{print_tools_manifest_json, serve_mcp_stdio_with_rollback_dir};
 use guap_mcp::PolicyMode;
 
 #[derive(Parser, Debug)]
@@ -25,6 +25,9 @@ struct Args {
     /// Optional root paths for search/folder/shortcut providers
     #[arg(long = "root")]
     roots: Vec<PathBuf>,
+    /// Optional directory for persistent *.rollback.json snapshot storage
+    #[arg(long = "rollback-dir", value_name = "PATH")]
+    rollback_dir: Option<PathBuf>,
     /// Verbose stderr logging
     #[arg(short, long)]
     verbose: bool,
@@ -38,5 +41,5 @@ fn main() -> anyhow::Result<()> {
         println!("{}", print_tools_manifest_json(policy, args.offline, args.roots)?);
         return Ok(());
     }
-    serve_mcp_stdio(policy, args.offline, args.roots)
+    serve_mcp_stdio_with_rollback_dir(policy, args.offline, args.roots, args.rollback_dir)
 }

@@ -350,20 +350,62 @@ fn apply_single_plan(plan: &PlannedBulkChange, backend: &dyn FileSystemOps) -> R
     // - Clear READONLY before writing timestamps.
     // - Set READONLY after writing timestamps.
     if plan.times_changed {
-        if plan.old_attrs.read_only && !plan.is_dir {
+        let unlocked_ro = if plan.old_attrs.read_only && !plan.is_dir {
             let mut unlocked = plan.old_attrs;
             unlocked.read_only = false;
             backend.set_attributes(&plan.path, &unlocked)?;
+            true
+        } else {
+            false
+        };
+        if let Err(ts_err) = backend.set_timestamps(&plan.path, &delta_ts) {
+            if unlocked_ro {
+                let _ = backend.set_attributes(&plan.path, &plan.old_attrs);
+            }
+            return Err(ts_err);
         }
-        backend.set_timestamps(&plan.path, &delta_ts)?;
-        if plan.attrs_changed || (plan.old_attrs.read_only && plan.new_attrs.read_only && !plan.is_dir) {
-            backend.set_attributes(&plan.path, &plan.new_attrs)?;
+        if (plan.attrs_changed || (plan.old_attrs.read_only && plan.new_attrs.read_only && !plan.is_dir))
+            && let Err(attr_err) = backend.set_attributes(&plan.path, &plan.new_attrs)
+        {
+            let _ = backend.set_timestamps(&plan.path, &plan.old_ts);
+            let _ = backend.set_attributes(&plan.path, &plan.old_attrs);
+            return Err(attr_err);
         }
     } else if plan.attrs_changed {
         backend.set_attributes(&plan.path, &plan.new_attrs)?;
     }
 
     Ok(())
+}
+
+fn restore_entry_state(
+    path: &Path,
+    is_dir: bool,
+    old_ts: &FileTimestamps,
+    old_attrs: &FileAttributes,
+    backend: &dyn FileSystemOps,
+) -> Result<(), FsError> {
+    let cur = backend.metadata(path)?;
+    let unlocked_ro = if cur.attributes.read_only && !is_dir {
+        let mut unlocked = cur.attributes;
+        unlocked.read_only = false;
+        backend.set_attributes(path, &unlocked)?;
+        true
+    } else {
+        false
+    };
+    if let Err(ts_err) = backend.set_timestamps(path, old_ts) {
+        if unlocked_ro {
+            let _ = backend.set_attributes(path, &cur.attributes);
+        }
+        return Err(ts_err);
+    }
+    backend.set_attributes(path, old_attrs)?;
+    Ok(())
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ActionCommand for BulkFileTimeAction {
@@ -393,8 +435,8 @@ impl ActionCommand for BulkFileTimeAction {
                 "created": { "description": "TimestampChange ('keep', RFC3339 string, or {set_exact/shift_seconds/copy_from})" },
                 "modified": { "description": "TimestampChange" },
                 "accessed": { "description": "TimestampChange" },
-                "set_attributes": { "type": "array", "items": { "type": "string" } },
-                "clear_attributes": { "type": "array", "items": { "type": "string" } }
+                "set_attributes": { "type": ["array", "string"], "items": { "type": "string" } },
+                "clear_attributes": { "type": ["array", "string"], "items": { "type": "string" } }
             }
         })
     }
@@ -487,14 +529,15 @@ impl ActionCommand for BulkFileTimeAction {
         }
 
         let mut succeeded = 0usize;
-        let mut failed = 0usize;
         let mut results = Vec::with_capacity(plans.len());
+        let mut applied_indices: Vec<usize> = Vec::new();
 
-        for plan in &plans {
+        for (idx, plan) in plans.iter().enumerate() {
             match apply_single_plan(plan, self.backend.as_ref()) {
                 Ok(()) => {
                     if plan.will_change {
                         succeeded += 1;
+                        applied_indices.push(idx);
                     }
                     results.push(json!({
                         "path": plan.path.to_string_lossy(),
@@ -504,12 +547,34 @@ impl ActionCommand for BulkFileTimeAction {
                     }));
                 }
                 Err(err) => {
-                    failed += 1;
-                    results.push(json!({
-                        "path": plan.path.to_string_lossy(),
-                        "status": "Error",
-                        "error": err.to_string(),
-                    }));
+                    let mut reverted = 0usize;
+                    let mut revert_errors = Vec::new();
+                    for &prev_idx in applied_indices.iter().rev() {
+                        let prev = &plans[prev_idx];
+                        match restore_entry_state(
+                            &prev.path,
+                            prev.is_dir,
+                            &prev.old_ts,
+                            &prev.old_attrs,
+                            self.backend.as_ref(),
+                        ) {
+                            Ok(()) => reverted += 1,
+                            Err(rev_err) => revert_errors.push(format!("{}: {rev_err}", prev.path.display())),
+                        }
+                    }
+                    let msg = if revert_errors.is_empty() {
+                        format!(
+                            "bulk_file_time_apply failed at '{}' ({err}); reverted {reverted} earlier item(s) in reverse order",
+                            plan.path.display()
+                        )
+                    } else {
+                        format!(
+                            "bulk_file_time_apply failed at '{}' ({err}); reverted {reverted} earlier item(s) with revert errors: {}",
+                            plan.path.display(),
+                            revert_errors.join("; ")
+                        )
+                    };
+                    return Err(McpToolError::ExecutionFailed(msg));
                 }
             }
         }
@@ -519,9 +584,125 @@ impl ActionCommand for BulkFileTimeAction {
         Ok(json!({
             "mode": "applied",
             "succeeded": succeeded,
-            "failed": failed,
+            "failed": 0usize,
             "results": results,
             "rollback_snapshot": recorded,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is marked non-restorable",
+                snapshot.snapshot_id
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct SnapshotEntry {
+            path: String,
+            #[serde(default)]
+            is_dir: bool,
+            #[serde(default)]
+            old_created: Option<DateTime<Utc>>,
+            #[serde(default)]
+            old_modified: Option<DateTime<Utc>>,
+            #[serde(default)]
+            old_accessed: Option<DateTime<Utc>>,
+            old_attributes_raw: u32,
+            #[serde(default = "default_true")]
+            will_change: bool,
+        }
+
+        let entries_val = snapshot
+            .before_state
+            .get("entries")
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing before_state.entries".to_string()))?;
+        let entries: Vec<SnapshotEntry> = serde_json::from_value(entries_val.clone())
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid before_state.entries: {e}")))?;
+
+        for entry in &entries {
+            self.policy
+                .check_path_allowed(Path::new(&entry.path))
+                .map_err(McpToolError::from)?;
+        }
+
+        let mut restore_items = Vec::new();
+        for entry in &entries {
+            if !entry.will_change {
+                continue;
+            }
+            let current = self.backend.metadata(Path::new(&entry.path)).ok();
+            restore_items.push((entry, current));
+        }
+
+        if dry_run {
+            let preview: Vec<Value> = restore_items
+                .iter()
+                .map(|(entry, current)| {
+                    json!({
+                        "path": entry.path,
+                        "is_dir": entry.is_dir,
+                        "restore_attributes": FileAttributes::from_raw(entry.old_attributes_raw).format_flags(),
+                        "restore_modified": entry.old_modified,
+                        "current_exists": current.is_some(),
+                        "current_attributes": current.as_ref().map(|m| m.attributes.format_flags()),
+                        "current_modified": current.as_ref().and_then(|m| m.timestamps.modified),
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "mode": "dry_run",
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "planned": preview.len(),
+                "entries": preview,
+            }));
+        }
+
+        let mut restored = 0usize;
+        let mut results = Vec::with_capacity(restore_items.len());
+        for (entry, _) in restore_items.iter().rev() {
+            let old_ts = FileTimestamps {
+                created: entry.old_created,
+                modified: entry.old_modified,
+                accessed: entry.old_accessed,
+            };
+            let old_attrs = FileAttributes::from_raw(entry.old_attributes_raw);
+            restore_entry_state(
+                Path::new(&entry.path),
+                entry.is_dir,
+                &old_ts,
+                &old_attrs,
+                self.backend.as_ref(),
+            )
+            .map_err(McpToolError::from)?;
+            restored += 1;
+            results.push(json!({
+                "path": entry.path,
+                "status": "Restored",
+                "restored_attributes": old_attrs.format_flags(),
+                "restored_modified": entry.old_modified,
+            }));
+        }
+
+        Ok(json!({
+            "mode": "rolled_back",
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "restored": restored,
+            "results": results,
         }))
     }
 }
