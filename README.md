@@ -14,7 +14,7 @@ Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packa
 1. **`fs2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback).
 3. **`fs2rust`** — Unified `clap 4.6` CLI (`search`, `ntfs`, `data`, `mcp`, `gui`, `action`, `list`, `export`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, `--dry-run`, and Merkle custody exports.
-4. **`fs2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **32 tools** (**24** read-only `TableProvider`s + **8** mutating `ActionCommand`s).
+4. **`fs2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **32 tools** (**24** read-only `TableProvider`s + **8** mutating `ActionCommand`s), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, wiring **7** compensating `guap/rollback` handlers (`alternate_stream_delete` is irreversible), and performing reverse-order mid-flight rollback across batch mutations.
 
 ---
 
@@ -26,7 +26,7 @@ Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packa
 | **Pure-Rust Binary Parsers** | **`$UsnJrnl` `USN_RECORD_V2`/`V3`, ATA SMART 512B + NVMe, JPEG/TIFF EXIF, `[MS-SHLLINK]`, HTML, VCF/LDIF** | Mixed closed-source parsers | Missing binary decoders |
 | **Single-Pass Multi-Hash** | **MD5, SHA-1, SHA-256, SHA-512, and CRC32 in one I/O pass (`hash_files`)** | Separate passes per tool | High disk I/O overhead |
 | **CSV Formula & Custody Safety** | **RFC-4180 formula neutralization + SHA-256/512 Merkle `CustodyManifest`** | Unneutralized CSV cells | No chain of custody |
-| **Mutation & Policy Safety** | **`--dry-run` + `ReadOnlyOnly` `-32003` gate before bulk timestamp, `.lnk`, ADS, or drive-letter changes** | Direct file/volume edits | Manual confirmation |
+| **Mutation & Policy Safety** | **`--dry-run` + `ReadOnlyOnly` `-32003` gate before `-32602` schema checks, `guap/rollback` (`7` restorable / `1` irreversible), & reverse-order mid-flight batch recovery** | Direct file/volume edits | Manual confirmation |
 
 ---
 
@@ -116,6 +116,7 @@ fs2rust gui              # Native Win32 GUI (fs2rust-win32)
 fs2rust gui --iced       # Cross-platform Iced 0.14 GUI (fs2rust-iced)
 fs2rust mcp --tools      # Dump all 32 MCP tool schemas (24 read-only + 8 mutating)
 fs2rust mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
+fs2rust-mcp --offline --allow-mutating --rollback-dir ./rollbacks  # Standalone MCP with persisted RollbackSnapshots
 ```
 
 ---
