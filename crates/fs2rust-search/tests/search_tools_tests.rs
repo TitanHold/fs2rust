@@ -1447,6 +1447,23 @@ impl FaultInjectingFs {
             fail_set_timestamps_on: None,
         }
     }
+
+    fn norm_path(path: &Path) -> PathBuf {
+        let sep = std::path::MAIN_SEPARATOR;
+        let s = path
+            .to_string_lossy()
+            .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+        let trimmed = s.trim_end_matches(sep);
+        if trimmed.is_empty() {
+            PathBuf::from(s)
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
+    fn matches_target(target: Option<&Path>, path: &Path) -> bool {
+        target.is_some_and(|t| Self::norm_path(t) == Self::norm_path(path))
+    }
 }
 
 impl FileSystemOps for FaultInjectingFs {
@@ -1479,7 +1496,7 @@ impl FileSystemOps for FaultInjectingFs {
     }
 
     fn set_timestamps(&self, path: &Path, timestamps: &FileTimestamps) -> Result<(), FsError> {
-        if self.fail_set_timestamps_on.as_deref() == Some(path) {
+        if Self::matches_target(self.fail_set_timestamps_on.as_deref(), path) {
             return Err(FsError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected set_timestamps failure",
@@ -1493,7 +1510,7 @@ impl FileSystemOps for FaultInjectingFs {
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), FsError> {
-        if self.fail_remove_on.as_deref() == Some(path) {
+        if Self::matches_target(self.fail_remove_on.as_deref(), path) {
             return Err(FsError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected remove_file failure",
@@ -1695,4 +1712,23 @@ fn midflight_folder_time_update_apply_reverts_child_folders_when_parent_fails() 
     assert_eq!(mock.metadata(c1).unwrap().timestamps.modified, Some(t_c1));
     assert_eq!(mock.metadata(c2).unwrap().timestamps.modified, Some(t_c2));
     assert_eq!(mock.metadata(root).unwrap().timestamps.modified, Some(t_root));
+}
+
+#[test]
+fn fault_injecting_fs_normalizes_mixed_path_separators() {
+    let mock = Arc::new(MockFileSystem::new());
+    let mut fault_fs = FaultInjectingFs::new(Arc::clone(&mock));
+    fault_fs.fail_remove_on = Some(PathBuf::from(r"C:\mid_lnk\c.lnk"));
+    fault_fs.fail_set_timestamps_on = Some(PathBuf::from(r"C:\mid_ftu\sub"));
+
+    assert_eq!(
+        FaultInjectingFs::norm_path(Path::new(r"C:\mid_lnk\c.lnk")),
+        FaultInjectingFs::norm_path(Path::new("C:/mid_lnk/c.lnk"))
+    );
+    assert!(fault_fs.remove_file(Path::new("C:/mid_lnk/c.lnk")).is_err());
+    assert!(
+        fault_fs
+            .set_timestamps(Path::new("C:/mid_ftu/sub/"), &FileTimestamps::default())
+            .is_err()
+    );
 }

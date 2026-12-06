@@ -8,6 +8,8 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 [![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/fs2rust-win32)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/fs2rust-mcp)
 
+> **Status: Active Development — Not Ready for Public Use**
+
 Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
 
 **`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/adpaolucci/guap-kit):
