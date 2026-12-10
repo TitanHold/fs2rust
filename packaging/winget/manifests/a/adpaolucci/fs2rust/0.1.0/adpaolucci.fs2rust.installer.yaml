@@ -16,7 +16,7 @@ NestedInstallerFiles:
 ReleaseDate: 2026-11-24
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/adpaolucci/fs2rust/releases/download/v0.1.0/fs2rust-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/TitanHold/fs2rust/releases/download/v0.1.0/fs2rust-x86_64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.9.0

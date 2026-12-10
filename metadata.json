@@ -2,7 +2,7 @@
   "name": "FS2Rust Filesystem, NTFS & Data Workstation",
   "version": "0.1.0",
   "description": "24-tool pure-Rust filesystem search, NTFS/disk/ETW telemetry, and structured data utility suite with dual Win32/Iced GUIs, CLI, Merkle custody reports, and policy-gated MCP server.",
-  "repository": "https://github.com/adpaolucci/fs2rust",
+  "repository": "https://github.com/TitanHold/fs2rust",
   "homepage": "https://guap.ca/fs2rust/",
   "license": "Apache-2.0",
   "binaries": [

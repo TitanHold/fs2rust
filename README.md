@@ -1,6 +1,6 @@
 # `fs2rust` — 24-Tool Pure-Rust Filesystem Search, NTFS/USN/SMART & Structured Data Suite
 
-Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/fs2rust/**](https://guap.ca/fs2rust/) • [**Project Wiki**](https://github.com/adpaolucci/fs2rust/wiki)
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/fs2rust/**](https://guap.ca/fs2rust/) • [**Project Wiki**](https://github.com/TitanHold/fs2rust/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
@@ -12,7 +12,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
 
-**`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/adpaolucci/guap-kit):
+**`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`fs2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback).
 3. **`fs2rust`** — Unified `clap 4.6` CLI (`search`, `ntfs`, `data`, `mcp`, `gui`, `action`, `list`, `export`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, `--dry-run`, and Merkle custody exports.
@@ -134,17 +134,17 @@ cargo build --workspace --release --offline
 
 ## Wiki Documentation
 
-Browse the full [`fs2rust` Project Wiki](https://github.com/adpaolucci/fs2rust/wiki):
-- [Architecture](https://github.com/adpaolucci/fs2rust/wiki/Architecture)
-- [NTFS, USN, SMART, Data & 24-Tool Matrix](https://github.com/adpaolucci/fs2rust/wiki/NTFS-USN-SMART-Data-and-24-Tool-Matrix)
-- [CLI Reference](https://github.com/adpaolucci/fs2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/adpaolucci/fs2rust/wiki/Dual-GUI-Guide)
-- [GUI Framework Decision & Comparison](https://github.com/adpaolucci/fs2rust/wiki/GUI-Framework-Decision-and-Comparison)
-- [MCP Server Guide](https://github.com/adpaolucci/fs2rust/wiki/MCP-Server-Guide)
-- [Reports & Forensic Exports](https://github.com/adpaolucci/fs2rust/wiki/Reports-and-Forensic-Exports)
-- [Validation Rules & Status Codes](https://github.com/adpaolucci/fs2rust/wiki/Validation-Rules-and-Status-Codes)
-- [Building, Testing & CI/CD](https://github.com/adpaolucci/fs2rust/wiki/Building-Testing-and-CI-CD)
-- [Security & Stability](https://github.com/adpaolucci/fs2rust/wiki/Security-and-Stability)
+Browse the full [`fs2rust` Project Wiki](https://github.com/TitanHold/fs2rust/wiki):
+- [Architecture](https://github.com/TitanHold/fs2rust/wiki/Architecture)
+- [NTFS, USN, SMART, Data & 24-Tool Matrix](https://github.com/TitanHold/fs2rust/wiki/NTFS-USN-SMART-Data-and-24-Tool-Matrix)
+- [CLI Reference](https://github.com/TitanHold/fs2rust/wiki/CLI-Reference)
+- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/fs2rust/wiki/Dual-GUI-Guide)
+- [GUI Framework Decision & Comparison](https://github.com/TitanHold/fs2rust/wiki/GUI-Framework-Decision-and-Comparison)
+- [MCP Server Guide](https://github.com/TitanHold/fs2rust/wiki/MCP-Server-Guide)
+- [Reports & Forensic Exports](https://github.com/TitanHold/fs2rust/wiki/Reports-and-Forensic-Exports)
+- [Validation Rules & Status Codes](https://github.com/TitanHold/fs2rust/wiki/Validation-Rules-and-Status-Codes)
+- [Building, Testing & CI/CD](https://github.com/TitanHold/fs2rust/wiki/Building-Testing-and-CI-CD)
+- [Security & Stability](https://github.com/TitanHold/fs2rust/wiki/Security-and-Stability)
 
 ## License
 

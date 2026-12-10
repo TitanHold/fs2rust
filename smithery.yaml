@@ -3,7 +3,7 @@
 name: fs2rust-mcp
 version: "0.1.0"
 description: "24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with read-only default MCP server"
-repository: "https://github.com/adpaolucci/fs2rust"
+repository: "https://github.com/TitanHold/fs2rust"
 license: "Apache-2.0"
 
 entrypoint:

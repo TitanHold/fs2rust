@@ -5,11 +5,11 @@ PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: adpaolucci
 PublisherUrl: https://github.com/adpaolucci
-PublisherSupportUrl: https://github.com/adpaolucci/fs2rust/issues
+PublisherSupportUrl: https://github.com/TitanHold/fs2rust/issues
 PackageName: FS2Rust
 PackageUrl: https://guap.ca/fs2rust/
 License: Apache-2.0
-LicenseUrl: https://github.com/adpaolucci/fs2rust/blob/main/LICENSE
+LicenseUrl: https://github.com/TitanHold/fs2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 adpaolucci
 ShortDescription: 24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with dual GUIs, CLI, and MCP server.
 Description: >-
@@ -34,7 +34,7 @@ Tags:
   - cli
   - gui
   - mcp
-ReleaseNotesUrl: https://github.com/adpaolucci/fs2rust/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/TitanHold/fs2rust/releases/tag/v0.1.0
 Documentations:
   - DocumentLabel: Project Hub & Documentation
     DocumentUrl: https://guap.ca/fs2rust/
