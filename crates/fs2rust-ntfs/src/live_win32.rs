@@ -1,5 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod ntfs_entries;
+pub use ntfs_entries::*;
+
 use crate::aligned_buf::AlignedBuf;
 use crate::app_io::{IoCounters, ProcessIoSnapshot};
 use crate::bin_util::{decode_utf16le_nul, read_u32_le};
@@ -10,42 +13,28 @@ use crate::disk_smart::{
 use crate::drive_letter::{DriveLetterEntry, MountedDeviceTarget, parse_mounted_device_value};
 use crate::etw_file::KernelFileRawEvent;
 use crate::folder_changes::{FolderChangeEntry, parse_file_notify_buffer};
-use crate::mft_ads::AdsEntry;
-use crate::property_system::FilePropertyEntry;
-use crate::reparse::{NtfsLinkEntry, parse_reparse_data_buffer};
-use crate::usn_journal::{UsnQueryMode, UsnRecord, parse_usn_ioctl_buffer};
 use chrono::{DateTime, Utc};
 use fs2rust_core::{FsError, windows_filetime_to_datetime};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::Read;
-use std::mem::{ManuallyDrop, size_of, zeroed};
-use std::path::{Path, PathBuf};
+use std::mem::{size_of, zeroed};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_JOURNAL_NOT_ACTIVE, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS,
-    ERROR_NOT_A_REPARSE_POINT, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WIN32_ERROR,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_JOURNAL_NOT_ACTIVE, ERROR_NO_MORE_ITEMS, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, DeleteVolumeMountPointW, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    CreateFileW, DeleteVolumeMountPointW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FindClose, FindFirstFileNameW, FindFirstStreamW, FindNextFileNameW, FindNextStreamW, FindStreamInfoStandard,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetLogicalDrives, GetVolumeInformationW,
+    FindClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, QueryDosDeviceW, ReadDirectoryChangesW, SetVolumeMountPointW,
-    WIN32_FIND_STREAM_DATA,
 };
-use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear, PropVariantToStringAlloc,
-};
-use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IBindCtx,
-};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_PROPERTY_INFO, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
@@ -61,35 +50,29 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Ioctl::{
-    DISK_PERFORMANCE, FSCTL_ENUM_USN_DATA, FSCTL_GET_REPARSE_POINT, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
-    IOCTL_DISK_PERFORMANCE, IOCTL_STORAGE_QUERY_PROPERTY, MFT_ENUM_DATA_V0, PropertyStandardQuery, ProtocolTypeNvme,
-    READ_ATTRIBUTES, READ_THRESHOLDS, READ_USN_JOURNAL_DATA_V0, SENDCMDINPARAMS, SENDCMDOUTPARAMS, SMART_CMD,
-    SMART_CYL_HI, SMART_CYL_LOW, SMART_RCV_DRIVE_DATA, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA, StorageDeviceProperty,
-    StorageDeviceProtocolSpecificProperty, USN_JOURNAL_DATA_V0,
+    DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, ProtocolTypeNvme,
+    READ_ATTRIBUTES, READ_THRESHOLDS, SENDCMDINPARAMS, SENDCMDOUTPARAMS, SMART_CMD, SMART_CYL_HI, SMART_CYL_LOW,
+    SMART_RCV_DRIVE_DATA, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
+    STORAGE_PROTOCOL_SPECIFIC_DATA, StorageDeviceProperty, StorageDeviceProtocolSpecificProperty,
 };
 use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW};
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
-use windows::Win32::System::Variant::VT_LPWSTR;
-use windows::Win32::UI::Shell::PropertiesSystem::{
-    GPS_DEFAULT, GPS_READWRITE, IPropertyDescription, IPropertyStore, PDFF_DEFAULT, PSCoerceToCanonicalValue,
-    PSGetNameFromPropertyKey, PSGetPropertyDescription, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
-};
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
 const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
 const RPC_E_CHANGED_MODE_HRESULT: i32 = 0x8001_0106u32 as i32;
 const E_ACCESSDENIED_HRESULT: i32 = 0x8007_0005u32 as i32;
 const STG_E_ACCESSDENIED_HRESULT: i32 = 0x8003_0005u32 as i32;
 
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(pub(super) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: `self.0` is an owned non-null, non-invalid Win32 `HANDLE` closed once on drop.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -97,11 +80,12 @@ impl Drop for OwnedHandle {
     }
 }
 
-struct OwnedFindHandle(HANDLE);
+pub(super) struct OwnedFindHandle(pub(super) HANDLE);
 
 impl Drop for OwnedFindHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: `self.0` is an owned find handle (`FindFirstStreamW`/`FindFirstFileNameW`) closed once on drop.
             unsafe {
                 let _ = FindClose(self.0);
             }
@@ -114,6 +98,7 @@ struct OwnedHKey(HKEY);
 impl Drop for OwnedHKey {
     fn drop(&mut self) {
         if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: `self.0` is an owned registry key handle from `RegOpenKeyExW` closed once on drop.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -121,12 +106,13 @@ impl Drop for OwnedHKey {
     }
 }
 
-struct ComApartmentGuard {
+pub(super) struct ComApartmentGuard {
     should_uninit: bool,
 }
 
 impl ComApartmentGuard {
-    fn init() -> Result<Self, FsError> {
+    pub(super) fn init() -> Result<Self, FsError> {
+        // SAFETY: `CoInitializeEx` initializes COM on the calling thread with `COINIT_APARTMENTTHREADED` and no reserved pointer.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {
             Ok(Self { should_uninit: true })
@@ -144,6 +130,7 @@ impl ComApartmentGuard {
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.should_uninit {
+            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` on the calling thread.
             unsafe {
                 CoUninitialize();
             }
@@ -151,13 +138,14 @@ impl Drop for ComApartmentGuard {
     }
 }
 
-struct OwnedCoTaskPwstr(PWSTR);
+pub(super) struct OwnedCoTaskPwstr(pub(super) PWSTR);
 
 impl OwnedCoTaskPwstr {
-    fn to_string_lossy(&self) -> String {
+    pub(super) fn to_string_lossy(&self) -> String {
         if self.0.is_null() {
             return String::new();
         }
+        // SAFETY: `self.0` is a non-null NUL-terminated UTF-16 `CoTaskMemAlloc` string returned by Win32 Shell/Property APIs.
         unsafe { self.0.to_string().unwrap_or_default() }
     }
 }
@@ -165,6 +153,7 @@ impl OwnedCoTaskPwstr {
 impl Drop for OwnedCoTaskPwstr {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated on the COM task allocator heap and is freed once on drop.
             unsafe {
                 CoTaskMemFree(Some(self.0.0.cast::<c_void>()));
             }
@@ -172,10 +161,11 @@ impl Drop for OwnedCoTaskPwstr {
     }
 }
 
-struct OwnedPropVariant(PROPVARIANT);
+pub(super) struct OwnedPropVariant(pub(super) PROPVARIANT);
 
 impl Drop for OwnedPropVariant {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an initialized `PROPVARIANT` owned by `OwnedPropVariant` and cleared once on drop.
         unsafe {
             let _ = PropVariantClear(&mut self.0);
         }
@@ -196,7 +186,7 @@ fn map_win32_err(op: &str, err: WIN32_ERROR) -> FsError {
     }
 }
 
-fn map_windows_core_err(op: &str, err: &windows::core::Error) -> FsError {
+pub(super) fn map_windows_core_err(op: &str, err: &windows::core::Error) -> FsError {
     let code = err.code().0;
     let win32_code = (code as u32) & 0xFFFF;
     if code == E_ACCESSDENIED_HRESULT
@@ -217,7 +207,7 @@ fn map_windows_core_err(op: &str, err: &windows::core::Error) -> FsError {
     }
 }
 
-fn wide_buf_to_string(buf: &[u16]) -> String {
+pub(super) fn wide_buf_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
@@ -226,6 +216,7 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
     let mut map = HashMap::new();
     let subkey = HSTRING::from(r"SYSTEM\MountedDevices");
     let mut hkey = HKEY::default();
+    // SAFETY: `HKEY_LOCAL_MACHINE` is predefined, `subkey` is a valid `HSTRING`, and `hkey` is a stack out-pointer.
     let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey, Some(0), KEY_READ, &mut hkey) };
     if status != WIN32_ERROR(0) {
         return map;
@@ -239,6 +230,7 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
         let mut val_type = 0u32;
         let mut data_buf = vec![0u8; 1024];
         let mut data_len = data_buf.len() as u32;
+        // SAFETY: `hkey` is open via `_guard`, `name_buf` has `name_len` writable `u16`s, and `data_buf` has `data_len` writable bytes.
         let err = unsafe {
             RegEnumValueW(
                 hkey,
@@ -267,6 +259,7 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
 
 pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
     let reg_map = read_mounted_devices_registry();
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns a bitmask of logical drives.
     let mask = unsafe { GetLogicalDrives() };
     let mut entries = Vec::new();
 
@@ -277,6 +270,7 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
         let letter = (b'A' + bit) as char;
         let root_str = format!(r"{letter}:\");
         let root_w = HSTRING::from(&root_str);
+        // SAFETY: `root_w` is a valid NUL-terminated UTF-16 root path `HSTRING`.
         let drive_type_code = unsafe { GetDriveTypeW(&root_w) };
         let drive_type = match drive_type_code {
             2 => "Removable",
@@ -291,6 +285,7 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
 
         let dos_name_w = HSTRING::from(format!("{letter}:"));
         let mut dos_buf = [0u16; 512];
+        // SAFETY: `dos_name_w` is a valid `HSTRING` and `dos_buf` is a 512-`u16` writable stack buffer.
         let dos_len = unsafe { QueryDosDeviceW(&dos_name_w, Some(&mut dos_buf)) };
         let dos_target = if dos_len > 0 {
             wide_buf_to_string(&dos_buf[..dos_len as usize])
@@ -299,6 +294,7 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
         };
 
         let mut guid_buf = [0u16; 128];
+        // SAFETY: `root_w` is a valid `HSTRING` with trailing backslash and `guid_buf` is a 128-`u16` writable buffer.
         let volume_guid = if unsafe { GetVolumeNameForVolumeMountPointW(&root_w, &mut guid_buf) }.is_ok() {
             wide_buf_to_string(&guid_buf)
         } else {
@@ -308,6 +304,7 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
         let mut label_buf = [0u16; 260];
         let mut fs_buf = [0u16; 128];
         let mut serial_raw = 0u32;
+        // SAFETY: `root_w` is a valid `HSTRING` and `label_buf`, `serial_raw`, and `fs_buf` are valid writable stack buffers.
         let vol_res = unsafe {
             GetVolumeInformationW(
                 &root_w,
@@ -339,10 +336,13 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
 
         let mut total_bytes_val = 0u64;
         let mut free_bytes_val = 0u64;
-        let (total_size, free_space) = if connected
-            && unsafe { GetDiskFreeSpaceExW(&root_w, None, Some(&mut total_bytes_val), Some(&mut free_bytes_val)) }
-                .is_ok()
-        {
+        let has_free_space = if connected {
+            // SAFETY: `root_w` is a valid `HSTRING` and `total_bytes_val`/`free_bytes_val` are initialized stack `u64` out-pointers.
+            unsafe { GetDiskFreeSpaceExW(&root_w, None, Some(&mut total_bytes_val), Some(&mut free_bytes_val)) }.is_ok()
+        } else {
+            false
+        };
+        let (total_size, free_space) = if has_free_space {
             (Some(total_bytes_val), Some(free_bytes_val))
         } else {
             (None, None)
@@ -385,11 +385,13 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
 pub fn set_volume_mount_point(mount_point: &str, volume_guid: &str) -> Result<(), FsError> {
     let mp_w = HSTRING::from(mount_point);
     let vg_w = HSTRING::from(volume_guid);
+    // SAFETY: `mp_w` and `vg_w` are valid NUL-terminated UTF-16 `HSTRING` arguments.
     unsafe { SetVolumeMountPointW(&mp_w, &vg_w) }.map_err(|e| map_windows_core_err("SetVolumeMountPointW", &e))
 }
 
 pub fn delete_volume_mount_point(mount_point: &str) -> Result<(), FsError> {
     let mp_w = HSTRING::from(mount_point);
+    // SAFETY: `mp_w` is a valid NUL-terminated UTF-16 `HSTRING` argument.
     unsafe { DeleteVolumeMountPointW(&mp_w) }.map_err(|e| map_windows_core_err("DeleteVolumeMountPointW", &e))
 }
 
@@ -406,6 +408,7 @@ pub fn query_disk_counters(device_paths: &[String]) -> Result<Vec<DiskPerformanc
 
     for dev in targets {
         let dev_w = HSTRING::from(&dev);
+        // SAFETY: `dev_w` is a valid `HSTRING`; `CreateFileW` opens metadata-only access (`dwDesiredAccess = 0`) to the physical drive.
         let handle_res = unsafe {
             CreateFileW(
                 &dev_w,
@@ -430,6 +433,7 @@ pub fn query_disk_counters(device_paths: &[String]) -> Result<Vec<DiskPerformanc
 
         let mut buf = AlignedBuf::zeroed(size_of::<DISK_PERFORMANCE>());
         let mut bytes_ret = 0u32;
+        // SAFETY: `handle.0` is an open drive handle and `buf` is an 8-byte aligned `DISK_PERFORMANCE`-sized writable buffer.
         let io_res = unsafe {
             DeviceIoControl(
                 handle.0,
@@ -482,6 +486,11 @@ struct EtwFileSink {
     events: Mutex<Vec<KernelFileRawEvent>>,
 }
 
+/// Decodes TDH top-level properties from a live ETW `EVENT_RECORD`.
+///
+/// # Safety
+/// `rec` must point to a valid live `EVENT_RECORD` supplied by `ProcessTrace` for the duration of the call.
+// SAFETY: Caller guarantees `rec` is a valid ETW `EVENT_RECORD` provided synchronously during `ProcessTrace`.
 unsafe fn extract_kernel_file_tdh(
     rec: &EVENT_RECORD,
     event_id: u16,
@@ -496,6 +505,7 @@ unsafe fn extract_kernel_file_tdh(
     let mut io_flags = 0u32;
     let mut file_path = String::new();
 
+    // SAFETY: `rec` is a valid `EVENT_RECORD`, `AlignedBuf` guarantees 8-byte alignment for `TRACE_EVENT_INFO`/`EVENT_PROPERTY_INFO`, and all property reads check `valid_len` and `prop_sz <= 65_536`.
     unsafe {
         let mut info_sz = 0u32;
         let st = TdhGetEventInformation(rec, None, None, &mut info_sz);
@@ -619,26 +629,40 @@ unsafe fn extract_kernel_file_tdh(
     }
 }
 
+/// ETW `BufferCallback` checking whether the capture stop flag has been triggered.
+///
+/// # Safety
+/// Must only be invoked by `ProcessTrace` with a valid `EVENT_TRACE_LOGFILEW` whose `Context` points to `EtwFileSink`.
+// SAFETY: Callback ABI and `EVENT_TRACE_LOGFILEW`/`EtwFileSink` lifetimes are guaranteed by `capture_kernel_file_events`.
 unsafe extern "system" fn etw_buffer_callback(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
     if logfile.is_null() {
         return 0;
     }
+    // SAFETY: `logfile` is non-null and valid for the duration of the `ProcessTrace` buffer callback.
     let lf = unsafe { &*logfile };
     if lf.Context.is_null() {
         return 0;
     }
+    // SAFETY: `lf.Context` points to the heap-allocated `EtwFileSink` kept alive until `worker.join()` completes.
     let sink = unsafe { &*(lf.Context.cast::<EtwFileSink>()) };
     u32::from(!sink.stop_flag.load(Ordering::Acquire))
 }
 
+/// ETW `EventRecordCallback` collecting `Kernel-File` events into `EtwFileSink`.
+///
+/// # Safety
+/// Must only be invoked by `ProcessTrace` with a valid `EVENT_RECORD` whose `UserContext` points to `EtwFileSink`.
+// SAFETY: Callback ABI and `EVENT_RECORD`/`EtwFileSink` lifetimes are guaranteed by `capture_kernel_file_events`.
 unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
     }
+    // SAFETY: `record` is non-null and valid for the duration of the `ProcessTrace` record callback.
     let rec = unsafe { &*record };
     if rec.UserContext.is_null() {
         return;
     }
+    // SAFETY: `rec.UserContext` points to the heap-allocated `EtwFileSink` kept alive until `worker.join()` completes.
     let sink = unsafe { &*(rec.UserContext.cast::<EtwFileSink>()) };
     if sink.stop_flag.load(Ordering::Acquire) {
         return;
@@ -651,6 +675,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
         .and_then(windows_filetime_to_datetime)
         .unwrap_or_else(Utc::now);
 
+    // SAFETY: `rec` is a valid live `EVENT_RECORD` provided by `ProcessTrace`.
     let ev = unsafe { extract_kernel_file_tdh(rec, event_id, pid, timestamp) };
     if let Ok(mut guard) = sink.events.lock() {
         if guard.len() < sink.max_events {
@@ -665,6 +690,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
 fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTIES> {
     buf.zero_fill();
     let total_prop_bytes = buf.capacity_bytes() as u32;
+    // SAFETY: `buf` was zero-filled and `EVENT_TRACE_PROPERTIES` is a POD C struct for which all-zero bytes are valid.
     let props = unsafe { buf.as_mut::<EVENT_TRACE_PROPERTIES>()? };
     props.Wnode.BufferSize = total_prop_bytes;
     props.Wnode.Flags = 0x0002_0000; // WNODE_FLAG_TRACED_GUID
@@ -684,6 +710,7 @@ struct EtwSessionGuard {
 
 impl Drop for EtwSessionGuard {
     fn drop(&mut self) {
+        // SAFETY: Disables the provider, stops the ETW session with an aligned `EVENT_TRACE_PROPERTIES` buffer and NUL-terminated `name_w`, and closes `consumer_handle` at most once via `.take()`.
         unsafe {
             let _ = EnableTraceEx2(
                 self.trace_handle,
@@ -727,6 +754,7 @@ pub fn capture_kernel_file_events(
         events: Mutex::new(Vec::new()),
     }));
 
+    // SAFETY: `start_buf`/`stop_buf` are 8-byte aligned buffers sized for `EVENT_TRACE_PROPERTIES` + logger name; `sink_ptr` is shared read-only (`&EtwFileSink` with `AtomicBool` + `Mutex`) across callbacks and reclaimed via `Box::from_raw` only after `std::thread::scope` joins `ProcessTrace` and `guard` stops the session.
     unsafe {
         // Stop any stale session using a separate buffer so ControlTraceW(STOP) never corrupts
         // the properties struct passed to StartTraceW.
@@ -842,6 +870,7 @@ pub fn watch_folder_changes(
     max_events: usize,
 ) -> Result<Vec<FolderChangeEntry>, FsError> {
     let dir_w = HSTRING::from(watch_dir.as_os_str());
+    // SAFETY: `dir_w` is a valid `HSTRING`; opens the directory with `FILE_LIST_DIRECTORY` and `FILE_FLAG_OVERLAPPED`.
     let h_dir = unsafe {
         CreateFileW(
             &dir_w,
@@ -856,6 +885,7 @@ pub fn watch_folder_changes(
     .map_err(|e| map_windows_core_err("CreateFileW(watch_dir)", &e))?;
     let h_dir = OwnedHandle(h_dir);
 
+    // SAFETY: Creates an unnamed manual-reset Win32 event object with default security attributes.
     let event =
         unsafe { CreateEventW(None, true, false, None) }.map_err(|e| map_windows_core_err("CreateEventW", &e))?;
     let event = OwnedHandle(event);
@@ -874,9 +904,11 @@ pub fn watch_folder_changes(
         if remaining.is_zero() {
             break;
         }
+        // SAFETY: `OVERLAPPED` is a POD C struct for which all-zero initialization is valid.
         let mut overlapped: OVERLAPPED = unsafe { zeroed() };
         overlapped.hEvent = event.0;
 
+        // SAFETY: `h_dir.0` is an open overlapped directory handle, and `buf`/`overlapped` stay alive until completion or `CancelIoEx` + `GetOverlappedResult(..., true)`.
         let issued = unsafe {
             ReadDirectoryChangesW(
                 h_dir.0,
@@ -894,9 +926,11 @@ pub fn watch_folder_changes(
         }
 
         let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `event.0` is a valid manual-reset event handle owned by `event`.
         let wait_res = unsafe { WaitForSingleObject(event.0, wait_ms) };
         if wait_res == WAIT_OBJECT_0 {
             let mut bytes_ret = 0u32;
+            // SAFETY: `h_dir.0` and `overlapped` correspond to the signaled `ReadDirectoryChangesW` request.
             if let Err(e) = unsafe { GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, false) } {
                 return Err(map_windows_core_err("GetOverlappedResult", &e));
             }
@@ -913,6 +947,7 @@ pub fn watch_folder_changes(
         } else {
             // Timeout or error: cancel pending async I/O and await completion before dropping buf.
             let mut bytes_ret = 0u32;
+            // SAFETY: Cancels the in-flight overlapped request on `h_dir.0` and blocks in `GetOverlappedResult(..., true)` before `overlapped` or `buf` can drop.
             unsafe {
                 let _ = CancelIoEx(h_dir.0, Some(&overlapped));
                 let _ = GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, true);
@@ -932,19 +967,21 @@ pub fn watch_folder_changes(
 }
 
 pub fn list_process_names() -> Result<HashMap<u32, String>, FsError> {
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes no pointers and returns an owned snapshot handle.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|e| map_windows_core_err("CreateToolhelp32Snapshot", &e))?;
     let snap = OwnedHandle(snap);
 
-    let mut pe = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..unsafe { zeroed() }
-    };
+    // SAFETY: `PROCESSENTRY32W` is a POD C struct; zero-initializing it and setting `dwSize` satisfies Toolhelp requirements.
+    let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     let mut map = HashMap::new();
+    // SAFETY: `snap.0` is a valid snapshot handle and `pe.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
     if unsafe { Process32FirstW(snap.0, &mut pe) }.is_ok() {
         loop {
             let name = wide_buf_to_string(&pe.szExeFile);
             map.insert(pe.th32ProcessID, name);
+            // SAFETY: `snap.0` is a valid snapshot handle and `pe` remains properly sized.
             if unsafe { Process32NextW(snap.0, &mut pe) }.is_err() {
                 break;
             }
@@ -954,15 +991,16 @@ pub fn list_process_names() -> Result<HashMap<u32, String>, FsError> {
 }
 
 pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes no pointers and returns an owned snapshot handle.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|e| map_windows_core_err("CreateToolhelp32Snapshot", &e))?;
     let snap = OwnedHandle(snap);
 
-    let mut pe = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..unsafe { zeroed() }
-    };
+    // SAFETY: `PROCESSENTRY32W` is a POD C struct; zero-initializing it and setting `dwSize` satisfies Toolhelp requirements.
+    let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     let mut out = Vec::new();
+    // SAFETY: `snap.0` is a valid snapshot handle and `pe.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
     if unsafe { Process32FirstW(snap.0, &mut pe) }.is_ok() {
         loop {
             let pid = pe.th32ProcessID;
@@ -972,11 +1010,14 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
             let mut access_denied = false;
 
             if pid != 0 {
-                match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                // SAFETY: Requests a read-only `PROCESS_QUERY_LIMITED_INFORMATION` handle for `pid` without inheritance.
+                let open_res = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+                match open_res {
                     Ok(h_proc) => {
                         let h_proc = OwnedHandle(h_proc);
                         let mut path_buf = [0u16; 1024];
                         let mut path_len = path_buf.len() as u32;
+                        // SAFETY: `h_proc.0` is an open process handle and `path_buf` has `path_len` writable `u16` elements.
                         if unsafe {
                             QueryFullProcessImageNameW(
                                 h_proc.0,
@@ -990,6 +1031,7 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
                             process_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
                         }
                         let mut io = IO_COUNTERS::default();
+                        // SAFETY: `h_proc.0` is an open process handle and `io` is an initialized stack `IO_COUNTERS` out-struct.
                         if unsafe { GetProcessIoCounters(h_proc.0, &mut io) }.is_ok() {
                             counters = IoCounters {
                                 read_operation_count: io.ReadOperationCount,
@@ -1019,6 +1061,7 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
                 access_denied,
             });
 
+            // SAFETY: `snap.0` is a valid snapshot handle and `pe` remains properly sized.
             if unsafe { Process32NextW(snap.0, &mut pe) }.is_err() {
                 break;
             }
@@ -1051,7 +1094,8 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
     for idx in indices {
         let dev_path = format!(r"\\.\PhysicalDrive{idx}");
         let dev_w = HSTRING::from(&dev_path);
-        let handle = match unsafe {
+        // SAFETY: `dev_w` is a valid physical drive path `HSTRING`; `CreateFileW` returns an owned handle on success.
+        let primary_open = unsafe {
             CreateFileW(
                 &dev_w,
                 GENERIC_READ.0 | GENERIC_WRITE.0,
@@ -1061,13 +1105,15 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                 FILE_FLAGS_AND_ATTRIBUTES(0),
                 None,
             )
-        } {
+        };
+        let handle = match primary_open {
             Ok(h) => OwnedHandle(h),
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
                 if code == ERROR_ACCESS_DENIED.0 {
                     // Fallback to metadata-only open for StorageDeviceProperty probe.
-                    match unsafe {
+                    // SAFETY: `dev_w` is a valid `HSTRING`; opens metadata-only access (`dwDesiredAccess = 0`) to probe storage descriptor.
+                    let fallback_open = unsafe {
                         CreateFileW(
                             &dev_w,
                             0,
@@ -1077,7 +1123,8 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                             FILE_FLAGS_AND_ATTRIBUTES(0),
                             None,
                         )
-                    } {
+                    };
+                    match fallback_open {
                         Ok(h) => OwnedHandle(h),
                         Err(_) => {
                             saw_access_denied = true;
@@ -1102,6 +1149,7 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         };
         let mut desc_buf = AlignedBuf::zeroed(4096);
         let mut bytes_ret = 0u32;
+        // SAFETY: `handle.0` is an open physical drive handle, `query` is an initialized `STORAGE_PROPERTY_QUERY`, and `desc_buf` is 8-byte aligned with 4096 writable bytes.
         if unsafe {
             DeviceIoControl(
                 handle.0,
@@ -1117,6 +1165,7 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         .is_ok()
         {
             let valid = (bytes_ret as usize).min(desc_buf.byte_len());
+            // SAFETY: `STORAGE_DEVICE_DESCRIPTOR` is a POD C struct populated by `IOCTL_STORAGE_QUERY_PROPERTY` within `valid` bytes.
             if let Some(desc) = unsafe { desc_buf.as_ref_with_len::<STORAGE_DEVICE_DESCRIPTOR>(valid) } {
                 let desc_bytes = &desc_buf.as_bytes()[..valid];
                 let vendor = read_cstr_at(desc_bytes, desc.VendorIdOffset);
@@ -1139,6 +1188,7 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
             let total_out = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 512;
             let mut in_buf = AlignedBuf::zeroed(total_in);
             let mut out_buf = AlignedBuf::zeroed(total_out);
+            // SAFETY: `in_buf` is zero-initialized and 8-byte aligned; `STORAGE_PROPERTY_QUERY` and `STORAGE_PROTOCOL_SPECIFIC_DATA` at `addl_off` (4-byte aligned) are POD structs within `total_in`.
             unsafe {
                 if let Some(q) = in_buf.as_mut::<STORAGE_PROPERTY_QUERY>() {
                     q.PropertyId = StorageDeviceProtocolSpecificProperty;
@@ -1154,7 +1204,8 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                 }
             }
             let mut ret = 0u32;
-            match unsafe {
+            // SAFETY: `handle.0` is open, `in_buf` has `total_in` initialized bytes, and `out_buf` has `total_out` writable aligned bytes.
+            let nvme_res = unsafe {
                 DeviceIoControl(
                     handle.0,
                     IOCTL_STORAGE_QUERY_PROPERTY,
@@ -1165,13 +1216,14 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                     Some(&mut ret),
                     None,
                 )
-            } {
+            };
+            match nvme_res {
                 Ok(()) => {
                     let valid = (ret as usize).min(out_buf.byte_len());
                     let proto_off = std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
-                    if let Some(data_desc) =
-                        unsafe { out_buf.as_ref_with_len::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>(valid) }
-                    {
+                    // SAFETY: `STORAGE_PROTOCOL_DATA_DESCRIPTOR` is a POD C struct populated by `IOCTL_STORAGE_QUERY_PROPERTY` within `valid` bytes.
+                    let data_desc_opt = unsafe { out_buf.as_ref_with_len::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>(valid) };
+                    if let Some(data_desc) = data_desc_opt {
                         let out_bytes = &out_buf.as_bytes()[..valid];
                         let log_start =
                             proto_off.saturating_add(data_desc.ProtocolSpecificData.ProtocolDataOffset as usize);
@@ -1211,6 +1263,7 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         let out_sz = size_of::<SENDCMDOUTPARAMS>() + 512;
         let mut attr_out_buf = AlignedBuf::zeroed(out_sz);
         let mut ret = 0u32;
+        // SAFETY: `handle.0` is open, `attr_in` is an initialized `SENDCMDINPARAMS`, and `attr_out_buf` provides `out_sz` writable aligned bytes.
         let attr_res = unsafe {
             DeviceIoControl(
                 handle.0,
@@ -1232,6 +1285,7 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                 thresh_in.irDriveRegs.bFeaturesReg = READ_THRESHOLDS as u8;
                 let mut thresh_out_buf = AlignedBuf::zeroed(out_sz);
                 let mut thresh_ret = 0u32;
+                // SAFETY: `handle.0` is open, `thresh_in` is an initialized `SENDCMDINPARAMS`, and `thresh_out_buf` provides `out_sz` writable aligned bytes.
                 let thresh_slice = unsafe {
                     DeviceIoControl(
                         handle.0,
@@ -1279,656 +1333,4 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         }
     }
     Ok(out)
-}
-
-fn collect_paths(roots: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, FsError> {
-    let mut out = Vec::new();
-    for root in roots {
-        if !root.exists() {
-            return Err(FsError::SourceUnavailable(format!(
-                "path '{}' does not exist",
-                root.display()
-            )));
-        }
-        out.push(root.clone());
-        if root.is_dir() {
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(rd) = std::fs::read_dir(&dir) {
-                    for entry in rd.flatten() {
-                        let p = entry.path();
-                        let is_symlink = std::fs::symlink_metadata(&p)
-                            .map(|m| m.file_type().is_symlink())
-                            .unwrap_or(false);
-                        out.push(p.clone());
-                        if recursive && p.is_dir() && !is_symlink {
-                            stack.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn read_stream_preview_and_hash(full_stream_path: &str) -> (String, String) {
-    let Ok(mut f) = std::fs::File::open(full_stream_path) else {
-        return (String::new(), String::new());
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 4096];
-    let mut preview = String::new();
-    let mut first = true;
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                if first {
-                    first = false;
-                    let plen = n.min(128);
-                    preview = String::from_utf8_lossy(&buf[..plen])
-                        .replace('\r', "\\r")
-                        .replace('\n', "\\n");
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (preview, hex::encode(hasher.finalize()))
-}
-
-pub fn enumerate_ads(
-    target_paths: &[PathBuf],
-    recursive: bool,
-    include_default_data: bool,
-) -> Result<Vec<AdsEntry>, FsError> {
-    let paths = collect_paths(target_paths, recursive)?;
-    let mut out = Vec::new();
-
-    for path in paths {
-        let path_str = path.to_string_lossy().to_string();
-        let path_w = HSTRING::from(path.as_os_str());
-        let mut data = WIN32_FIND_STREAM_DATA::default();
-        let h_res =
-            unsafe { FindFirstStreamW(&path_w, FindStreamInfoStandard, (&raw mut data).cast::<c_void>(), None) };
-        let h = match h_res {
-            Ok(h) => OwnedFindHandle(h),
-            Err(e) => {
-                let code = (e.code().0 as u32) & 0xFFFF;
-                if code == ERROR_HANDLE_EOF.0 || code == ERROR_FILE_NOT_FOUND.0 {
-                    continue;
-                }
-                if code == ERROR_INVALID_PARAMETER.0 || code == ERROR_NOT_SUPPORTED.0 {
-                    return Err(FsError::Unsupported(format!(
-                        "Alternate Data Streams unsupported on '{}'",
-                        path.display()
-                    )));
-                }
-                continue;
-            }
-        };
-
-        loop {
-            let stream_name = wide_buf_to_string(&data.cStreamName);
-            let is_default = stream_name.eq_ignore_ascii_case("::$DATA");
-            if include_default_data || !is_default {
-                let clean_suffix = stream_name
-                    .strip_suffix(":$DATA")
-                    .or_else(|| stream_name.strip_suffix(":$data"))
-                    .unwrap_or(&stream_name);
-                let full_stream_path = if is_default {
-                    path_str.clone()
-                } else {
-                    format!("{path_str}{clean_suffix}")
-                };
-                let (content_preview, sha256) = if is_default {
-                    (String::new(), String::new())
-                } else {
-                    read_stream_preview_and_hash(&full_stream_path)
-                };
-                let size = u64::try_from(data.StreamSize).unwrap_or(0);
-                out.push(AdsEntry {
-                    file_path: path_str.clone(),
-                    stream_name,
-                    full_stream_path,
-                    stream_size: size,
-                    allocated_size: size,
-                    resident: size < 1024,
-                    mft_record: None,
-                    attributes: "-".to_string(),
-                    content_preview,
-                    sha256,
-                });
-            }
-
-            if let Err(e) = unsafe { FindNextStreamW(h.0, (&raw mut data).cast::<c_void>()) } {
-                let code = (e.code().0 as u32) & 0xFFFF;
-                if code == ERROR_HANDLE_EOF.0 || code == ERROR_NO_MORE_FILES.0 {
-                    break;
-                }
-                break;
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-pub fn delete_ads(full_stream_path: &str) -> Result<(), FsError> {
-    let w = HSTRING::from(full_stream_path);
-    unsafe { DeleteFileW(&w) }.map_err(|e| map_windows_core_err("DeleteFileW(ADS)", &e))
-}
-
-fn enumerate_hardlinks_for_file(path: &Path) -> Vec<String> {
-    let path_w = HSTRING::from(path.as_os_str());
-    let mut cap = 512usize;
-    let mut buf = vec![0u16; cap];
-    let mut len = cap as u32;
-    let h = match unsafe { FindFirstFileNameW(&path_w, 0, &mut len, PWSTR(buf.as_mut_ptr())) } {
-        Ok(h) => OwnedFindHandle(h),
-        Err(e) => {
-            if ((e.code().0 as u32) & 0xFFFF) == ERROR_MORE_DATA.0 && len > 0 {
-                cap = (len as usize).max(512);
-                buf.resize(cap, 0);
-                len = cap as u32;
-                match unsafe { FindFirstFileNameW(&path_w, 0, &mut len, PWSTR(buf.as_mut_ptr())) } {
-                    Ok(h2) => OwnedFindHandle(h2),
-                    Err(_) => return Vec::new(),
-                }
-            } else {
-                return Vec::new();
-            }
-        }
-    };
-
-    let drive_prefix = path
-        .to_string_lossy()
-        .get(0..2)
-        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or("")
-        .to_string();
-
-    let mut links = Vec::new();
-    let push_link = |raw_buf: &[u16], raw_len: u32, list: &mut Vec<String>| {
-        let s = wide_buf_to_string(&raw_buf[..raw_buf.len().min(raw_len as usize)]);
-        if !s.is_empty() {
-            if s.starts_with('\\') && !drive_prefix.is_empty() {
-                list.push(format!("{drive_prefix}{s}"));
-            } else {
-                list.push(s);
-            }
-        }
-    };
-    push_link(&buf, len, &mut links);
-
-    loop {
-        len = buf.len() as u32;
-        match unsafe { FindNextFileNameW(h.0, &mut len, PWSTR(buf.as_mut_ptr())) } {
-            Ok(()) => push_link(&buf, len, &mut links),
-            Err(e) => {
-                let code = (e.code().0 as u32) & 0xFFFF;
-                if code == ERROR_MORE_DATA.0 && len > 0 {
-                    buf.resize(len as usize + 16, 0);
-                    len = buf.len() as u32;
-                    if unsafe { FindNextFileNameW(h.0, &mut len, PWSTR(buf.as_mut_ptr())) }.is_ok() {
-                        push_link(&buf, len, &mut links);
-                        continue;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    links
-}
-
-pub fn inspect_ntfs_links(
-    target_paths: &[PathBuf],
-    recursive: bool,
-    include_hardlinks: bool,
-) -> Result<Vec<NtfsLinkEntry>, FsError> {
-    let paths = collect_paths(target_paths, recursive)?;
-    let mut out = Vec::new();
-
-    for path in paths {
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let is_reparse = meta.file_type().is_symlink() || {
-            use std::os::windows::fs::MetadataExt;
-            (meta.file_attributes() & 0x0400) != 0
-        };
-        let is_dir = meta.is_dir();
-
-        let path_w = HSTRING::from(path.as_os_str());
-        let Ok(h_raw) = (unsafe {
-            CreateFileW(
-                &path_w,
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            )
-        }) else {
-            continue;
-        };
-        let h = OwnedHandle(h_raw);
-
-        let mut file_info = BY_HANDLE_FILE_INFORMATION::default();
-        let (file_id, link_count) = if unsafe { GetFileInformationByHandle(h.0, &mut file_info) }.is_ok() {
-            (
-                (u64::from(file_info.nFileIndexHigh) << 32) | u64::from(file_info.nFileIndexLow),
-                file_info.nNumberOfLinks,
-            )
-        } else {
-            (0, 1)
-        };
-
-        if is_reparse {
-            let mut rbuf = AlignedBuf::zeroed(16_384);
-            let mut ret = 0u32;
-            match unsafe {
-                DeviceIoControl(
-                    h.0,
-                    FSCTL_GET_REPARSE_POINT,
-                    None,
-                    0,
-                    Some(rbuf.as_mut_ptr().cast()),
-                    rbuf.byte_len() as u32,
-                    Some(&mut ret),
-                    None,
-                )
-            } {
-                Ok(()) => {
-                    let valid = (ret as usize).min(rbuf.byte_len());
-                    if let Ok(parsed) = parse_reparse_data_buffer(&rbuf.as_bytes()[..valid], is_dir) {
-                        let target_exists = if parsed.is_relative {
-                            path.parent()
-                                .map(|p| p.join(&parsed.resolved_target).exists())
-                                .unwrap_or(false)
-                        } else {
-                            !parsed.resolved_target.is_empty() && Path::new(&parsed.resolved_target).exists()
-                        };
-                        out.push(NtfsLinkEntry {
-                            link_path: path.to_string_lossy().to_string(),
-                            link_type: parsed.kind.as_str().to_string(),
-                            target_path: parsed.resolved_target,
-                            substitute_name: parsed.substitute_name,
-                            print_name: parsed.print_name,
-                            is_relative: parsed.is_relative,
-                            target_exists,
-                            hard_link_count: link_count,
-                            file_id,
-                            reparse_tag: parsed.tag.to_be_bytes().to_vec(),
-                        });
-                    }
-                }
-                Err(e) => {
-                    let code = (e.code().0 as u32) & 0xFFFF;
-                    if code != ERROR_NOT_A_REPARSE_POINT.0 {
-                        tracing::debug!(path = %path.display(), code, "FSCTL_GET_REPARSE_POINT failed");
-                    }
-                }
-            }
-        }
-
-        if include_hardlinks && !is_dir && link_count > 1 {
-            let siblings = enumerate_hardlinks_for_file(&path);
-            for sib in siblings {
-                if !sib.eq_ignore_ascii_case(&path.to_string_lossy()) {
-                    out.push(NtfsLinkEntry {
-                        link_path: path.to_string_lossy().to_string(),
-                        link_type: "HardLink".to_string(),
-                        target_path: sib.clone(),
-                        substitute_name: sib,
-                        print_name: String::new(),
-                        is_relative: false,
-                        target_exists: true,
-                        hard_link_count: link_count,
-                        file_id,
-                        reparse_tag: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-fn canonicalize_for_shell(path: &Path) -> Result<String, FsError> {
-    if !path.exists() {
-        return Err(FsError::SourceUnavailable(format!(
-            "file '{}' does not exist",
-            path.display()
-        )));
-    }
-    let abs = std::fs::canonicalize(path).map_err(|e| FsError::from_io(path, e))?;
-    let s = abs.to_string_lossy();
-    Ok(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
-}
-
-fn format_property_key(key: &PROPERTYKEY) -> String {
-    let g = key.fmtid;
-    format!(
-        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}} {}",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7],
-        key.pid
-    )
-}
-
-pub fn read_file_properties(file_path: &Path) -> Result<Vec<FilePropertyEntry>, FsError> {
-    let _com = ComApartmentGuard::init()?;
-    let clean_path = canonicalize_for_shell(file_path)?;
-    let path_w = HSTRING::from(&clean_path);
-
-    let store: IPropertyStore = unsafe {
-        SHGetPropertyStoreFromParsingName::<_, Option<&IBindCtx>, IPropertyStore>(&path_w, None, GPS_DEFAULT)
-    }
-    .map_err(|e| map_windows_core_err("SHGetPropertyStoreFromParsingName", &e))?;
-
-    let count = unsafe { store.GetCount() }.map_err(|e| map_windows_core_err("IPropertyStore::GetCount", &e))?;
-    let mut entries = Vec::with_capacity(count as usize);
-
-    for i in 0..count {
-        let mut key = PROPERTYKEY::default();
-        if unsafe { store.GetAt(i, &mut key) }.is_err() {
-            continue;
-        }
-        let prop_key_str = format_property_key(&key);
-        let canonical_name = unsafe { PSGetNameFromPropertyKey(&key) }
-            .ok()
-            .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| prop_key_str.clone());
-
-        let mut display_name = canonical_name.clone();
-        let mut desc_ptr: *mut c_void = std::ptr::null_mut();
-        let desc_opt: Option<IPropertyDescription> =
-            if unsafe { PSGetPropertyDescription(&key, &IPropertyDescription::IID, &mut desc_ptr) }.is_ok()
-                && !desc_ptr.is_null()
-            {
-                let d: IPropertyDescription = unsafe { IPropertyDescription::from_raw(desc_ptr) };
-                if let Ok(dn) = unsafe { d.GetDisplayName() } {
-                    let s = OwnedCoTaskPwstr(dn).to_string_lossy();
-                    if !s.is_empty() {
-                        display_name = s;
-                    }
-                }
-                Some(d)
-            } else {
-                None
-            };
-
-        let pv = match unsafe { store.GetValue(&key) } {
-            Ok(v) => OwnedPropVariant(v),
-            Err(_) => continue,
-        };
-        let vt = unsafe { pv.0.Anonymous.Anonymous.vt.0 };
-        let value = if let Some(desc) = &desc_opt {
-            unsafe { desc.FormatForDisplay(&pv.0, PDFF_DEFAULT) }
-                .ok()
-                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                .unwrap_or_else(|| {
-                    unsafe { PropVariantToStringAlloc(&pv.0) }
-                        .ok()
-                        .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                        .unwrap_or_default()
-                })
-        } else {
-            unsafe { PropVariantToStringAlloc(&pv.0) }
-                .ok()
-                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                .unwrap_or_default()
-        };
-
-        entries.push(FilePropertyEntry {
-            file_path: clean_path.clone(),
-            canonical_name,
-            property_key: prop_key_str,
-            display_name,
-            value_type: format!("VT({vt})"),
-            value,
-            read_only_prop: false,
-        });
-    }
-
-    Ok(entries)
-}
-
-pub fn set_file_property(file_path: &Path, canonical_name: &str, value: &str) -> Result<FilePropertyEntry, FsError> {
-    let _com = ComApartmentGuard::init()?;
-    let clean_path = canonicalize_for_shell(file_path)?;
-    let path_w = HSTRING::from(&clean_path);
-    let name_w = HSTRING::from(canonical_name);
-
-    let mut key = PROPERTYKEY::default();
-    unsafe { PSGetPropertyKeyFromName(&name_w, &mut key) }
-        .map_err(|e| FsError::InvalidArgument(format!("unknown property '{canonical_name}': {e}")))?;
-
-    let store: IPropertyStore = unsafe {
-        SHGetPropertyStoreFromParsingName::<_, Option<&IBindCtx>, IPropertyStore>(&path_w, None, GPS_READWRITE)
-    }
-    .map_err(|e| map_windows_core_err("SHGetPropertyStoreFromParsingName(GPS_READWRITE)", &e))?;
-
-    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let byte_len = wide.len() * 2;
-    let raw_mem = unsafe { CoTaskMemAlloc(byte_len) };
-    if raw_mem.is_null() {
-        return Err(FsError::Io(std::io::Error::new(
-            std::io::ErrorKind::OutOfMemory,
-            "CoTaskMemAlloc failed",
-        )));
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), raw_mem.cast::<u16>(), wide.len());
-    }
-    let mut pv = PROPVARIANT::default();
-    pv.Anonymous.Anonymous = ManuallyDrop::new(PROPVARIANT_0_0 {
-        vt: VT_LPWSTR,
-        wReserved1: 0,
-        wReserved2: 0,
-        wReserved3: 0,
-        Anonymous: PROPVARIANT_0_0_0 {
-            pwszVal: PWSTR(raw_mem.cast::<u16>()),
-        },
-    });
-    let mut owned_pv = OwnedPropVariant(pv);
-
-    let _ = unsafe { PSCoerceToCanonicalValue(&key, &mut owned_pv.0) };
-    unsafe { store.SetValue(&key, &owned_pv.0) }.map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
-    unsafe { store.Commit() }.map_err(|e| map_windows_core_err("IPropertyStore::Commit", &e))?;
-
-    Ok(FilePropertyEntry {
-        file_path: clean_path,
-        canonical_name: canonical_name.to_string(),
-        property_key: format_property_key(&key),
-        display_name: canonical_name.to_string(),
-        value_type: "VT_LPWSTR".to_string(),
-        value: value.to_string(),
-        read_only_prop: false,
-    })
-}
-
-pub fn clear_file_property(file_path: &Path, canonical_name: &str) -> Result<(), FsError> {
-    let _com = ComApartmentGuard::init()?;
-    let clean_path = canonicalize_for_shell(file_path)?;
-    let path_w = HSTRING::from(&clean_path);
-    let name_w = HSTRING::from(canonical_name);
-
-    let mut key = PROPERTYKEY::default();
-    unsafe { PSGetPropertyKeyFromName(&name_w, &mut key) }
-        .map_err(|e| FsError::InvalidArgument(format!("unknown property '{canonical_name}': {e}")))?;
-
-    let store: IPropertyStore = unsafe {
-        SHGetPropertyStoreFromParsingName::<_, Option<&IBindCtx>, IPropertyStore>(&path_w, None, GPS_READWRITE)
-    }
-    .map_err(|e| map_windows_core_err("SHGetPropertyStoreFromParsingName(GPS_READWRITE)", &e))?;
-
-    // VT_EMPTY clears/removes the property from the store.
-    let empty_pv = OwnedPropVariant(PROPVARIANT::default());
-    unsafe { store.SetValue(&key, &empty_pv.0) }.map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
-    unsafe { store.Commit() }.map_err(|e| map_windows_core_err("IPropertyStore::Commit", &e))?;
-
-    Ok(())
-}
-
-pub fn read_usn_journal(
-    device_path: &str,
-    start_usn: i64,
-    reason_mask: u32,
-    max_records: usize,
-    mode: UsnQueryMode,
-) -> Result<Vec<UsnRecord>, FsError> {
-    let dev_w = HSTRING::from(device_path);
-    let h = unsafe {
-        CreateFileW(
-            &dev_w,
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-    }
-    .map_err(|e| map_windows_core_err("CreateFileW(USN volume)", &e))?;
-    let h = OwnedHandle(h);
-
-    let mut journal_data = USN_JOURNAL_DATA_V0::default();
-    let mut ret = 0u32;
-    unsafe {
-        DeviceIoControl(
-            h.0,
-            FSCTL_QUERY_USN_JOURNAL,
-            None,
-            0,
-            Some((&raw mut journal_data).cast()),
-            size_of::<USN_JOURNAL_DATA_V0>() as u32,
-            Some(&mut ret),
-            None,
-        )
-    }
-    .map_err(|e| map_windows_core_err("FSCTL_QUERY_USN_JOURNAL", &e))?;
-
-    let mut records = Vec::new();
-    let mut buf = AlignedBuf::zeroed(65_536);
-    let limit = max_records.clamp(1, 100_000);
-
-    match mode {
-        UsnQueryMode::Journal => {
-            let mut cur_usn = start_usn.max(journal_data.FirstUsn);
-            for _ in 0..1024 {
-                if records.len() >= limit {
-                    break;
-                }
-                let input = READ_USN_JOURNAL_DATA_V0 {
-                    StartUsn: cur_usn,
-                    ReasonMask: reason_mask,
-                    ReturnOnlyOnClose: 0,
-                    Timeout: 0,
-                    BytesToWaitFor: 0,
-                    UsnJournalID: journal_data.UsnJournalID,
-                };
-                let mut bytes_ret = 0u32;
-                match unsafe {
-                    DeviceIoControl(
-                        h.0,
-                        FSCTL_READ_USN_JOURNAL,
-                        Some((&raw const input).cast()),
-                        size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                        Some(buf.as_mut_ptr().cast()),
-                        buf.byte_len() as u32,
-                        Some(&mut bytes_ret),
-                        None,
-                    )
-                } {
-                    Ok(()) => {
-                        let valid = (bytes_ret as usize).min(buf.byte_len());
-                        let (next_usn, batch) = parse_usn_ioctl_buffer(&buf.as_bytes()[..valid])?;
-                        let empty = batch.is_empty();
-                        records.extend(batch);
-                        if empty || next_usn <= cur_usn {
-                            break;
-                        }
-                        cur_usn = next_usn;
-                    }
-                    Err(e) => {
-                        let code = (e.code().0 as u32) & 0xFFFF;
-                        if code == ERROR_HANDLE_EOF.0 {
-                            break;
-                        }
-                        return Err(map_windows_core_err("FSCTL_READ_USN_JOURNAL", &e));
-                    }
-                }
-            }
-        }
-        UsnQueryMode::EnumMft => {
-            let mut cur_frn = 0u64;
-            for _ in 0..1024 {
-                if records.len() >= limit {
-                    break;
-                }
-                let input = MFT_ENUM_DATA_V0 {
-                    StartFileReferenceNumber: cur_frn,
-                    LowUsn: 0,
-                    HighUsn: journal_data.NextUsn,
-                };
-                let mut bytes_ret = 0u32;
-                match unsafe {
-                    DeviceIoControl(
-                        h.0,
-                        FSCTL_ENUM_USN_DATA,
-                        Some((&raw const input).cast()),
-                        size_of::<MFT_ENUM_DATA_V0>() as u32,
-                        Some(buf.as_mut_ptr().cast()),
-                        buf.byte_len() as u32,
-                        Some(&mut bytes_ret),
-                        None,
-                    )
-                } {
-                    Ok(()) => {
-                        let valid = (bytes_ret as usize).min(buf.byte_len());
-                        let (next_frn, batch) = parse_usn_ioctl_buffer(&buf.as_bytes()[..valid])?;
-                        let next_u64 = next_frn as u64;
-                        let empty = batch.is_empty();
-                        records.extend(batch);
-                        if empty || next_u64 <= cur_frn {
-                            break;
-                        }
-                        cur_frn = next_u64;
-                    }
-                    Err(e) => {
-                        let code = (e.code().0 as u32) & 0xFFFF;
-                        if code == ERROR_HANDLE_EOF.0 {
-                            break;
-                        }
-                        return Err(map_windows_core_err("FSCTL_ENUM_USN_DATA", &e));
-                    }
-                }
-            }
-        }
-    }
-
-    records.truncate(limit);
-    Ok(records)
-}
-
-#[allow(dead_code)]
-fn _unused_btreemap_marker() -> BTreeMap<String, String> {
-    BTreeMap::new()
 }

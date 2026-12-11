@@ -86,6 +86,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `0..size_of::<T>()` holds a valid initialized `T`.
     pub unsafe fn as_ref<T>(&self) -> Option<&T> {
         // SAFETY: Caller upholds validity of `T`; bounds and alignment are checked by `as_ref_with_len`.
         unsafe { self.as_ref_with_len(self.byte_len) }
@@ -96,6 +97,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `0..size_of::<T>()` holds a valid initialized `T`.
     pub unsafe fn as_ref_with_len<T>(&self, valid_bytes: usize) -> Option<&T> {
         let bound = valid_bytes.min(self.byte_len);
         if align_of::<T>() > align_of::<u64>() || size_of::<T>() > bound {
@@ -114,6 +116,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure the bytes in `0..size_of::<T>()` are valid for mutable access as `T`.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `0..size_of::<T>()` is valid for mutable access as `T`.
     pub unsafe fn as_mut<T>(&mut self) -> Option<&mut T> {
         // SAFETY: Delegated to `as_mut_at` at offset 0.
         unsafe { self.as_mut_at(0) }
@@ -124,6 +127,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure the bytes in `byte_offset..byte_offset + size_of::<T>()` are valid for mutable access as `T`.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `byte_offset..byte_offset + size_of::<T>()` is valid for mutable access as `T`.
     pub unsafe fn as_mut_at<T>(&mut self, byte_offset: usize) -> Option<&mut T> {
         if align_of::<T>() > align_of::<u64>() || !byte_offset.is_multiple_of(align_of::<T>()) {
             return None;
@@ -146,6 +150,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure all `count` elements at offset 0 are valid initialized `T` values.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `count` elements at offset 0 are valid initialized `T` values.
     pub unsafe fn as_slice<T>(&self, count: usize) -> Option<&[T]> {
         // SAFETY: Delegated to `as_slice_at_with_len` with checked bounds.
         unsafe { self.as_slice_at_with_len(0, count, self.byte_len) }
@@ -156,6 +161,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure all `count` elements at `byte_offset` are valid initialized `T` values.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `count` elements at `byte_offset` are valid initialized `T` values.
     pub unsafe fn as_slice_at<T>(&self, byte_offset: usize, count: usize) -> Option<&[T]> {
         // SAFETY: Delegated to `as_slice_at_with_len` with checked bounds.
         unsafe { self.as_slice_at_with_len(byte_offset, count, self.byte_len) }
@@ -167,6 +173,7 @@ impl AlignedBuf {
     /// # Safety
     /// Caller must ensure all `count` elements at `byte_offset` are valid initialized `T` values.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `count` elements at `byte_offset` are valid initialized `T` values.
     pub unsafe fn as_slice_at_with_len<T>(&self, byte_offset: usize, count: usize, valid_bytes: usize) -> Option<&[T]> {
         let bound = valid_bytes.min(self.byte_len);
         if align_of::<T>() > align_of::<u64>() || !byte_offset.is_multiple_of(align_of::<T>()) {
@@ -289,6 +296,7 @@ impl AlignedU16Buf {
     /// # Safety
     /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `0..size_of::<T>()` holds a valid initialized `T`.
     pub unsafe fn as_ref<T>(&self) -> Option<&T> {
         if align_of::<T>() > align_of::<u16>() || size_of::<T>() > self.byte_len {
             return None;
@@ -306,6 +314,7 @@ impl AlignedU16Buf {
     /// # Safety
     /// Caller must ensure all `count` elements are valid initialized `T` values.
     #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees all `count` elements are valid initialized `T` values.
     pub unsafe fn as_slice<T>(&self, count: usize) -> Option<&[T]> {
         if align_of::<T>() > align_of::<u16>() {
             return None;
@@ -370,20 +379,28 @@ mod tests {
         assert_eq!(buf.byte_len(), size_of::<MockHeader>() * 2 + 5);
 
         {
+            // SAFETY: `MockHeader` is a POD `#[repr(C)]` integer struct for which zeroed bytes are valid.
             let h = unsafe { buf.as_mut::<MockHeader>() }.unwrap();
             h.tag = 0xCAFE_BABE;
             h.count = 2;
             h.flags = 0x1234_5678_9ABC_DEF0;
         }
+        // SAFETY: `buf` starts with an initialized `MockHeader`.
         let h_ref = unsafe { buf.as_ref::<MockHeader>() }.unwrap();
         assert_eq!(h_ref.tag, 0xCAFE_BABE);
         assert_eq!(h_ref.flags, 0x1234_5678_9ABC_DEF0);
 
+        // SAFETY: `buf` contains 2 zero/value-initialized `MockHeader` structs.
         assert_eq!(unsafe { buf.as_slice::<MockHeader>(2) }.unwrap().len(), 2);
+        // SAFETY: Out-of-bounds count 3 is rejected before creating a slice.
         assert!(unsafe { buf.as_slice::<MockHeader>(3) }.is_none());
+        // SAFETY: Overflowing count `usize::MAX` is rejected before creating a slice.
         assert!(unsafe { buf.as_slice::<MockHeader>(usize::MAX) }.is_none());
+        // SAFETY: Misaligned offset 4 (for 8-byte aligned `MockHeader`) is rejected before dereferencing.
         assert!(unsafe { buf.as_slice_at::<MockHeader>(4, 1) }.is_none());
+        // SAFETY: Short `valid_bytes` is rejected before creating a reference.
         assert!(unsafe { buf.as_ref_with_len::<MockHeader>(size_of::<MockHeader>() - 1) }.is_none());
+        // SAFETY: Over-aligned `Align16` (> 8-byte alignment) is rejected before creating a reference.
         assert!(unsafe { buf.as_ref::<Align16>() }.is_none());
 
         buf.resize_zeroed(16);
@@ -415,8 +432,11 @@ mod tests {
         assert_eq!(u16b.read_utf16_nul(0), Some(vec![b'Z' as u16, 0]));
         #[allow(unsafe_code)]
         {
+            // SAFETY: `u32` alignment (4) > `AlignedU16Buf` alignment (2), so `as_ref` returns `None` without dereferencing.
             assert!(unsafe { u16b.as_ref::<u32>() }.is_none());
+            // SAFETY: `u16b` holds 8 initialized bytes (4 `u16` elements).
             assert_eq!(unsafe { u16b.as_slice::<u16>(4) }.unwrap().len(), 4);
+            // SAFETY: Out-of-bounds count 5 (> 4 `u16` elements) is rejected before creating a slice.
             assert!(unsafe { u16b.as_slice::<u16>(5) }.is_none());
         }
     }
