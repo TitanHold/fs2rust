@@ -6,7 +6,10 @@ use fs2rust_data::compare::{CompareKeyMode, TableCompareOptions, TableComparePro
 use fs2rust_data::csv_view::{CsvTableProvider, CsvViewOptions};
 use fs2rust_data::encoding::{TextEncoding, decode_bytes};
 use fs2rust_data::exif::{ExifDataViewProvider, IfdKind, TiffEndianness, parse_exif};
-use fs2rust_data::html2text::{HtmlAsTextOptions, HtmlAsTextProvider, HtmlLinksProvider, html_to_text};
+use fs2rust_data::html2text::{
+    HtmlAsTextOptions, HtmlAsTextProvider, HtmlLinksProvider, MAX_HTML_NESTING_DEPTH, MAX_HTML_RENDER_INDENT,
+    MAX_HTML_TABLE_CELL_PAD, MAX_HTML_TEXT_OUTPUT_BYTES, html_to_text, html_to_text_with_max_output,
+};
 use fs2rust_data::query::{TabularQueryFormat, TabularQueryRequest, TabularQuerySource, evaluate_query};
 use fs2rust_data::register_data_tools;
 use guap_export::{ExportFormat, ExportOptions};
@@ -1107,4 +1110,172 @@ fn html_as_text_ignores_nested_state_mutating_tags_inside_title() {
             String::from_utf8_lossy(html)
         );
     }
+}
+
+#[test]
+fn html_as_text_bounds_50k_nested_blockquote_and_list_tags() {
+    let opts = HtmlAsTextOptions::default();
+
+    // 1. 50,000 nested <blockquote> tags with <p> at every depth + full unwind back to depth 0
+    let mut bq_html = String::with_capacity(50_000 * 32);
+    for _ in 0..50_000 {
+        bq_html.push_str("<blockquote><p>q</p>");
+    }
+    for _ in 0..50_000 {
+        bq_html.push_str("</blockquote>");
+    }
+    bq_html.push_str("<p>top_level</p>");
+    let bq_out = html_to_text(bq_html.as_bytes(), &opts);
+    let max_bq_prefix = "> ".repeat(MAX_HTML_RENDER_INDENT);
+    assert!(bq_out.text.contains(&format!("{max_bq_prefix}q")));
+    assert!(!bq_out.text.contains(&"> ".repeat(MAX_HTML_RENDER_INDENT + 1)));
+    assert!(bq_out.text.ends_with("\n\ntop_level"));
+    assert!(bq_out.text.len() <= MAX_HTML_TEXT_OUTPUT_BYTES);
+
+    // Partial unwind past MAX_HTML_RENDER_INDENT checks true blockquote_depth tracking
+    let mut bq_partial = "<blockquote>".repeat(70);
+    bq_partial.push_str("<p>at70</p>");
+    bq_partial.push_str(&"</blockquote>".repeat(40));
+    bq_partial.push_str("<p>at30</p>");
+    bq_partial.push_str(&"</blockquote>".repeat(30));
+    bq_partial.push_str("<p>at0</p>");
+    let bq_p_out = html_to_text(bq_partial.as_bytes(), &opts);
+    let expected_partial = format!("{0}at70\n\n{1}at30\n\nat0", "> ".repeat(32), "> ".repeat(30));
+    assert_eq!(bq_p_out.text, expected_partial);
+
+    // 2. 50,000 nested <ul> tags with <li> at every depth + list_overflow_depth unwind
+    let mut ul_html = String::with_capacity(50_000 * 20);
+    for _ in 0..50_000 {
+        ul_html.push_str("<ul><li>x</li>");
+    }
+    for _ in 0..50_000 {
+        ul_html.push_str("</ul>");
+    }
+    ul_html.push_str("<ul><li>outer_item</li></ul>");
+    let ul_out = html_to_text(ul_html.as_bytes(), &opts);
+    let max_li_indent = "  ".repeat(MAX_HTML_RENDER_INDENT);
+    assert!(ul_out.text.contains(&format!("{max_li_indent}- x")));
+    assert!(!ul_out.text.contains(&"  ".repeat(MAX_HTML_RENDER_INDENT + 1)));
+    assert!(ul_out.text.ends_with("\n\n- outer_item"));
+    assert!(ul_out.text.len() <= MAX_HTML_TEXT_OUTPUT_BYTES);
+
+    // Overflow & ordered-list counter preservation across MAX_HTML_NESTING_DEPTH
+    let mut ol_ul = String::from("<ol>");
+    ol_ul.push_str(&"<ul>".repeat(MAX_HTML_NESTING_DEPTH + 9));
+    ol_ul.push_str("<li>deep</li>");
+    ol_ul.push_str(&"</ul>".repeat(MAX_HTML_NESTING_DEPTH + 9));
+    ol_ul.push_str("<li>first_ord</li><li>second_ord</li></ol>");
+    let ol_out = html_to_text(ol_ul.as_bytes(), &opts);
+    assert_eq!(
+        ol_out.text,
+        format!("{max_li_indent}- deep\n\n1. first_ord\n\n2. second_ord")
+    );
+}
+
+#[test]
+fn html_as_text_skips_5000_script_and_style_tags_without_quadratic_blowup() {
+    let opts = HtmlAsTextOptions::default();
+    let mut html = String::with_capacity(5_000 * 48 + 64);
+    for idx in 0..5_000 {
+        if idx % 2 == 0 {
+            html.push_str("<script>var x = 1; alert('x');</script>");
+        } else {
+            html.push_str("<SCRIPT type='text/javascript'>evil();</ScRiPt>");
+        }
+    }
+    for _ in 0..1_000 {
+        html.push_str("<style>.hidden{display:none;}</STYLE>");
+    }
+    html.push_str("<p>Clean Visible Text</p>");
+
+    let started = std::time::Instant::now();
+    let out = html_to_text(html.as_bytes(), &opts);
+    let elapsed = started.elapsed();
+
+    assert_eq!(out.text, "Clean Visible Text");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "5,000 <script> tags took unexpectedly long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn html_as_text_clamps_wide_cell_table_padding_against_dos() {
+    let opts = HtmlAsTextOptions::default();
+    let huge_cell = "W".repeat(50_000);
+    let mut html = format!("<table><tr><th>Key</th><th>Val</th></tr><tr><td>{huge_cell}</td><td>big</td></tr>");
+    for _ in 0..500 {
+        html.push_str("<tr><td>k</td><td>v</td></tr>");
+    }
+    html.push_str("</table>");
+
+    let out = html_to_text(html.as_bytes(), &opts);
+    assert!(out.text.contains(&"-".repeat(MAX_HTML_TABLE_CELL_PAD)));
+    assert!(!out.text.contains(&"-".repeat(MAX_HTML_TABLE_CELL_PAD + 1)));
+    // Without padding clamp, 500 narrow rows * 50,000 spaces would exceed 25 MB.
+    assert!(
+        out.text.len() < 400_000,
+        "expected bounded table output, got {} bytes",
+        out.text.len()
+    );
+}
+
+#[test]
+fn html_as_text_enforces_aggregate_output_byte_cap_and_utf8_boundaries() {
+    assert_eq!(MAX_HTML_NESTING_DEPTH, 64);
+    assert_eq!(MAX_HTML_RENDER_INDENT, 32);
+    assert_eq!(MAX_HTML_TEXT_OUTPUT_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_HTML_TABLE_CELL_PAD, 128);
+
+    let opts = HtmlAsTextOptions::default();
+
+    // 1. Zero limit produces empty text and blocks
+    let zero_out = html_to_text_with_max_output(b"<h1>Title</h1><p>Body</p>", &opts, 0);
+    assert!(zero_out.text.is_empty());
+    assert!(zero_out.blocks.is_empty());
+
+    // 2. Small aggregate cap across headings, paragraphs, lists, tables, pre, and link footnotes
+    let rich_html = concat!(
+        "<h1>Heading One</h1>",
+        "<p>First paragraph with <a href=\"https://example.com/1\">link</a> and extra text.</p>",
+        "<ul><li>List item alpha</li><li>List item beta</li></ul>",
+        "<table><tr><th>ColA</th><th>ColB</th></tr><tr><td>Val1</td><td>Val2</td></tr></table>",
+        "<pre>preformatted line one\npreformatted line two</pre>",
+        "<p>Trailing paragraph that must be omitted</p>"
+    );
+    let small_out = html_to_text_with_max_output(rich_html.as_bytes(), &opts, 96);
+    assert!(small_out.text.len() <= 96);
+    assert!(!small_out.text.is_empty());
+    assert!(!small_out.text.contains("Trailing paragraph"));
+    let blocks_bytes: usize = small_out.blocks.iter().map(|b| b.text.len()).sum();
+    assert!(blocks_bytes <= 96);
+
+    // 3. Single oversized paragraph, heading, pre, and list item truncate strictly to cap
+    for html in [
+        format!("<p>{}</p>", "A".repeat(2_000)),
+        format!("<h1>{}</h1>", "B".repeat(2_000)),
+        format!("<pre>{}</pre>", "C".repeat(2_000)),
+        format!("<ul><li>{}</li></ul>", "D".repeat(2_000)),
+    ] {
+        let out = html_to_text_with_max_output(html.as_bytes(), &opts, 64);
+        assert_eq!(out.text.len(), 64);
+        assert_eq!(out.blocks.len(), 1);
+        assert_eq!(out.blocks[0].text.len(), 64);
+    }
+
+    // 4. Multi-byte UTF-8 boundary truncation never splits codepoints
+    let euro_html = format!("<p>{}</p>", "€".repeat(50));
+    let euro_out = html_to_text_with_max_output(euro_html.as_bytes(), &opts, 10);
+    assert_eq!(euro_out.text, "€€€");
+    assert_eq!(euro_out.text.len(), 9);
+
+    // 5. Default MAX_HTML_TEXT_OUTPUT_BYTES caps >16 MiB documents
+    let chunk = format!("<p>{}</p>", "Z".repeat(4_000));
+    let mut big_html = String::with_capacity(18 * 1024 * 1024);
+    for _ in 0..4_600 {
+        big_html.push_str(&chunk);
+    }
+    let big_out = html_to_text(big_html.as_bytes(), &opts);
+    assert!(big_out.text.len() <= MAX_HTML_TEXT_OUTPUT_BYTES);
+    assert!(big_out.blocks.iter().map(|b| b.text.len()).sum::<usize>() <= MAX_HTML_TEXT_OUTPUT_BYTES);
 }

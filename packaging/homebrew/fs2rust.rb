@@ -1,5 +1,5 @@
 class Fs2rust < Formula
-  desc "24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite"
+  desc "32-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite"
   homepage "https://guap.ca/fs2rust/"
   version "0.1.0"
   license "Apache-2.0"

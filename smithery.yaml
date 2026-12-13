@@ -2,7 +2,7 @@
 # https://smithery.ai
 name: fs2rust-mcp
 version: "0.1.0"
-description: "24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with read-only default MCP server"
+description: "32-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with read-only default MCP server"
 repository: "https://github.com/TitanHold/fs2rust"
 license: "Apache-2.0"
 
@@ -65,3 +65,19 @@ tools:
     description: "Pure-Rust HTML-to-text extractor preserving headings, lists, tables, preformatted blocks, and link footnotes."
   - name: fs2rust.data.addr_view
     description: "Pure-Rust contact book reader for vCard (.vcf), LDIF (.ldif), and contact CSV files."
+  - name: alternate_stream_delete
+    description: "Delete a named NTFS Alternate Data Stream (refuses default ::$DATA stream)"
+  - name: bulk_file_time_apply
+    description: "Apply bulk timestamp and attribute changes to target files and folders"
+  - name: drive_letter_assign
+    description: "Assign a volume GUID to a drive letter or NTFS mount-point directory (SetVolumeMountPointW)"
+  - name: drive_letter_remove
+    description: "Remove a drive letter or NTFS mount-point mapping (DeleteVolumeMountPointW)"
+  - name: folder_time_update_apply
+    description: "Update folder timestamps bottom-up to match their newest child files"
+  - name: property_system_set
+    description: "Set a Windows Property System canonical property on a file via IPropertyStore (GPS_READWRITE)"
+  - name: shortcuts_delete
+    description: "Delete Windows .lnk shortcuts (guarded by only_if_broken = true by default)"
+  - name: shortcuts_fix_target
+    description: "Update the target path, working directory, or arguments inside a Windows .lnk shortcut"
