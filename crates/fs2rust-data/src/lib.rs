@@ -25,7 +25,7 @@ pub use error::DataError;
 pub use exif::{ExifDataViewProvider, ExifDocument, ExifEntry, IfdKind, TiffEndianness, TiffFieldType, parse_exif};
 pub use html2text::{
     HeadingStyle, HtmlAsTextOptions, HtmlAsTextOutput, HtmlAsTextProvider, HtmlBlock, HtmlLink, HtmlLinksProvider,
-    html_to_text,
+    MAX_HTML_NESTING_DEPTH, MAX_HTML_RENDER_INDENT, MAX_HTML_TABLE_CELL_PAD, MAX_HTML_TEXT_OUTPUT_BYTES, html_to_text,
 };
 pub use query::{
     TabularQueryEvaluation, TabularQueryFormat, TabularQueryProvider, TabularQueryRequest, TabularQuerySource,

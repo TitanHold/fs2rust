@@ -501,3 +501,156 @@ fn cli_folder_time_apply_without_max_depth_passes_schema_validation() {
     let sub_mtime: chrono::DateTime<Utc> = fs::metadata(&sub).unwrap().modified().unwrap().into();
     assert_eq!(sub_mtime.timestamp(), expected_dt.timestamp());
 }
+
+#[test]
+fn metadata_smithery_and_mcp_json_match_live_32_tool_registry() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    // 1. Live MCP registry via JSON-RPC tools/list across all PolicyModes
+    let mut live_tools: BTreeMap<String, bool> = BTreeMap::new();
+    for mode in [
+        guap_mcp::PolicyMode::ReadOnlyOnly,
+        guap_mcp::PolicyMode::AllowMutating,
+        guap_mcp::PolicyMode::DryRunOnly,
+    ] {
+        let reg = fs2rust_mcp::build_fs2rust_registry(mode, true, Vec::new());
+        let list_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list"
+            }))
+            .expect("tools/list response");
+        let live_tools_arr = list_resp["result"]["tools"].as_array().expect("result.tools array");
+        assert_eq!(live_tools_arr.len(), 32);
+
+        let mut mode_tools: BTreeMap<String, bool> = BTreeMap::new();
+        for tool in live_tools_arr {
+            let name = tool["name"].as_str().unwrap().to_string();
+            let ro = tool["annotations"]["readOnlyHint"].as_bool().unwrap();
+            let dest = tool["annotations"]["destructiveHint"].as_bool().unwrap();
+            assert_ne!(ro, dest, "inconsistent hints for {name}");
+            assert!(mode_tools.insert(name, !ro).is_none(), "duplicate live tool");
+        }
+        assert_eq!(mode_tools.values().filter(|&&m| !m).count(), 24);
+        assert_eq!(mode_tools.values().filter(|&&m| m).count(), 8);
+        if live_tools.is_empty() {
+            live_tools = mode_tools;
+        } else {
+            assert_eq!(live_tools, mode_tools, "tool set varied by PolicyMode");
+        }
+    }
+
+    // 2. metadata.json
+    let metadata_raw = fs::read_to_string(workspace_root.join("metadata.json")).unwrap();
+    let metadata: Value = serde_json::from_str(&metadata_raw).unwrap();
+    assert_eq!(metadata["mcp_tools_count"], json!(32));
+    let meta_arr = metadata["tools"].as_array().unwrap();
+    assert_eq!(meta_arr.len(), 32);
+
+    let mut meta_tools: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    for entry in meta_arr {
+        let id = entry["id"].as_str().unwrap().to_string();
+        let ro = entry["readOnly"].as_bool().unwrap();
+        let is_mut = entry["is_mutating"].as_bool().unwrap();
+        assert_ne!(ro, is_mut, "inconsistent readOnly/is_mutating for {id}");
+        let summary = entry["summary"].as_str().unwrap().to_string();
+        assert!(
+            meta_tools.insert(id, (is_mut, summary)).is_none(),
+            "duplicate metadata tool"
+        );
+    }
+    let live_mut_map: BTreeMap<String, bool> = meta_tools.iter().map(|(k, (m, _))| (k.clone(), *m)).collect();
+    assert_eq!(live_tools, live_mut_map, "live registry vs metadata.json mismatch");
+
+    // 3. smithery.yaml
+    let smithery_raw = fs::read_to_string(workspace_root.join("smithery.yaml")).unwrap();
+    let mut smithery_desc = None;
+    let mut entrypoint_cmd = None;
+    let mut entrypoint_args: Vec<String> = Vec::new();
+    let mut build_crate = None;
+    let mut section = "";
+    let mut in_args = false;
+    let mut smithery_tools: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+
+    for raw_line in smithery_raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !raw_line.starts_with(' ') && trimmed.ends_with(':') {
+            section = trimmed.trim_end_matches(':');
+            in_args = false;
+            continue;
+        }
+        if section.is_empty() {
+            if let Some(val) = trimmed.strip_prefix("description:") {
+                smithery_desc = Some(val.trim().trim_matches('"').to_string());
+            }
+            continue;
+        }
+        if section == "entrypoint" {
+            if let Some(val) = trimmed.strip_prefix("command:") {
+                entrypoint_cmd = Some(val.trim().trim_matches('"').to_string());
+                in_args = false;
+            } else if trimmed == "args:" {
+                in_args = true;
+            } else if in_args && let Some(arg) = trimmed.strip_prefix("- ") {
+                entrypoint_args.push(arg.trim().trim_matches('"').to_string());
+            }
+        } else if section == "build" {
+            if let Some(val) = trimmed.strip_prefix("crate:") {
+                build_crate = Some(val.trim().trim_matches('"').to_string());
+            }
+        } else if section == "tools" {
+            if let Some(name) = trimmed.strip_prefix("- name:") {
+                cur_name = Some(name.trim().trim_matches('"').to_string());
+            } else if let Some(desc) = trimmed.strip_prefix("description:") {
+                let name = cur_name.take().expect("smithery description without preceding - name");
+                let clean_desc = desc.trim().trim_matches('"').to_string();
+                assert!(
+                    smithery_tools.insert(name, clean_desc).is_none(),
+                    "duplicate tool in smithery.yaml"
+                );
+            }
+        }
+    }
+    assert!(
+        cur_name.is_none(),
+        "dangling tool entry in smithery.yaml without description"
+    );
+    assert!(
+        smithery_desc.as_deref().is_some_and(|d| d.starts_with("32-tool")),
+        "expected 32-tool description in smithery.yaml, got {smithery_desc:?}"
+    );
+    assert_eq!(entrypoint_cmd.as_deref(), Some("fs2rust"));
+    assert_eq!(entrypoint_args, vec!["mcp".to_string()]);
+    assert_eq!(build_crate.as_deref(), Some("fs2rust-cli"));
+    assert_eq!(smithery_tools.len(), 32);
+
+    let smithery_ids: BTreeSet<String> = smithery_tools.keys().cloned().collect();
+    let live_ids: BTreeSet<String> = live_tools.keys().cloned().collect();
+    assert_eq!(smithery_ids, live_ids, "smithery.yaml vs live MCP registry mismatch");
+
+    for (id, (is_mut, meta_summary)) in &meta_tools {
+        if *is_mut {
+            assert_eq!(
+                smithery_tools.get(id).map(String::as_str),
+                Some(meta_summary.as_str()),
+                "mutating tool description mismatch in smithery.yaml for {id}"
+            );
+        }
+    }
+
+    // 4. mcp.json
+    let mcp_raw = fs::read_to_string(workspace_root.join("mcp.json")).unwrap();
+    let mcp_json: Value = serde_json::from_str(&mcp_raw).unwrap();
+    let server = &mcp_json["mcpServers"]["fs2rust"];
+    assert_eq!(server["command"], json!("fs2rust"));
+    assert_eq!(server["args"], json!(["mcp"]));
+}

@@ -61,6 +61,15 @@ pub struct HtmlAsTextOutput {
     pub word_count: usize,
 }
 
+/// Maximum list nesting depth tracked on `list_stack` before switching to `list_overflow_depth`.
+pub const MAX_HTML_NESTING_DEPTH: usize = 64;
+/// Maximum rendered indentation depth for blockquotes (`"> "`) and lists (`"  "`).
+pub const MAX_HTML_RENDER_INDENT: usize = 32;
+/// Default aggregate maximum output byte budget enforced by [`html_to_text`].
+pub const MAX_HTML_TEXT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum column padding width used when rendering Markdown pipe tables.
+pub const MAX_HTML_TABLE_CELL_PAD: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListKind {
     Unordered,
@@ -73,14 +82,116 @@ enum HtmlToken {
     EndTag(String),
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn push_bounded(buf: &mut String, chunk: &str, max_len: usize, collapse_ws: bool) {
+    if buf.len() >= max_len || chunk.is_empty() {
+        return;
+    }
+    if collapse_ws && buf.chars().last().is_some_and(char::is_whitespace) && chunk.chars().all(char::is_whitespace) {
+        return;
+    }
+    let avail = max_len - buf.len();
+    if chunk.len() <= avail {
+        buf.push_str(chunk);
+    } else {
+        buf.push_str(truncate_utf8(chunk, avail));
+    }
+}
+
+struct OutputAccumulator {
+    max_bytes: usize,
+    used_bytes: usize,
+    out_sections: Vec<String>,
+    blocks: Vec<HtmlBlock>,
+    truncated: bool,
+}
+
+impl OutputAccumulator {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            out_sections: Vec::new(),
+            blocks: Vec::new(),
+            truncated: max_bytes == 0,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        if self.truncated {
+            return 0;
+        }
+        let sep_len = if self.out_sections.is_empty() { 0 } else { 2 };
+        self.max_bytes.saturating_sub(self.used_bytes).saturating_sub(sep_len)
+    }
+
+    fn is_full(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn push_section(&mut self, block_kind: Option<&str>, content: String) {
+        if content.is_empty() {
+            return;
+        }
+        let avail = self.remaining();
+        if avail == 0 {
+            self.truncated = true;
+            return;
+        }
+        let sep_len = if self.out_sections.is_empty() { 0 } else { 2 };
+        let final_str = if content.len() <= avail {
+            content
+        } else {
+            self.truncated = true;
+            let clipped = truncate_utf8(&content, avail);
+            if clipped.is_empty() {
+                return;
+            }
+            clipped.to_string()
+        };
+        self.used_bytes += sep_len + final_str.len();
+        if let Some(kind) = block_kind {
+            self.blocks.push(HtmlBlock {
+                kind: kind.to_string(),
+                text: final_str.clone(),
+            });
+        }
+        self.out_sections.push(final_str);
+    }
+}
+
 /// Convert raw HTML bytes into structured plain text, blocks, and deduplicated link footnotes.
 pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput {
+    html_to_text_with_max_output(bytes, opts, MAX_HTML_TEXT_OUTPUT_BYTES)
+}
+
+/// Internal bounded HTML-to-text entry point for deterministic small-limit tests.
+#[doc(hidden)]
+pub fn html_to_text_with_max_output(
+    bytes: &[u8],
+    opts: &HtmlAsTextOptions,
+    max_output_bytes: usize,
+) -> HtmlAsTextOutput {
     let decoded = decode_bytes(bytes);
     let tokens = tokenize_html(&decoded.text);
 
+    let title_cap = max_output_bytes.clamp(1024, MAX_HTML_TEXT_OUTPUT_BYTES);
+    let links_cap = max_output_bytes.clamp(4096, MAX_HTML_TEXT_OUTPUT_BYTES);
+
     let mut title = String::new();
-    let mut blocks: Vec<HtmlBlock> = Vec::new();
+    let mut out = OutputAccumulator::new(max_output_bytes);
     let mut links: Vec<HtmlLink> = Vec::new();
+    let mut links_bytes = 0usize;
     let mut link_index_by_href: HashMap<String, usize> = HashMap::new();
 
     let mut in_title = false;
@@ -91,88 +202,91 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
     let mut heading_buf = String::new();
 
     let mut list_stack: Vec<ListKind> = Vec::new();
+    let mut list_overflow_depth = 0usize;
     let mut active_list_item: Option<(usize, String, String)> = None; // (depth, prefix, text)
 
     let mut in_table = false;
     let mut current_table_rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Option<Vec<String>> = None;
     let mut current_cell: Option<String> = None;
+    let mut table_est_bytes = 0usize;
 
     let mut active_link: Option<(String, String)> = None; // (href, text)
     let mut para_buf = String::new();
-    let mut out_sections: Vec<String> = Vec::new();
 
-    let flush_paragraph = |buf: &mut String, out: &mut Vec<String>, blks: &mut Vec<HtmlBlock>, bq_depth: usize| {
+    let flush_paragraph = |buf: &mut String, out: &mut OutputAccumulator, bq_depth: usize| {
         let trimmed = collapse_inline_whitespace(buf);
         buf.clear();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !out.is_full() {
             let line = if bq_depth > 0 {
-                format!("{}{trimmed}", "> ".repeat(bq_depth))
+                format!("{}{trimmed}", "> ".repeat(bq_depth.min(MAX_HTML_RENDER_INDENT)))
             } else {
                 trimmed
             };
-            blks.push(HtmlBlock {
-                kind: "paragraph".to_string(),
-                text: line.clone(),
-            });
-            out.push(line);
+            out.push_section(Some("paragraph"), line);
         }
     };
 
-    let flush_list_item =
-        |item: &mut Option<(usize, String, String)>, out: &mut Vec<String>, blks: &mut Vec<HtmlBlock>| {
-            if let Some((depth, prefix, text)) = item.take() {
-                let trimmed = collapse_inline_whitespace(&text);
-                if !trimmed.is_empty() {
-                    let indent = "  ".repeat(depth.saturating_sub(1));
-                    let line = format!("{indent}{prefix}{trimmed}");
-                    blks.push(HtmlBlock {
-                        kind: "list_item".to_string(),
-                        text: line.clone(),
-                    });
-                    out.push(line);
-                }
+    let flush_list_item = |item: &mut Option<(usize, String, String)>, out: &mut OutputAccumulator| {
+        if let Some((depth, prefix, text)) = item.take() {
+            let trimmed = collapse_inline_whitespace(&text);
+            if !trimmed.is_empty() && !out.is_full() {
+                let indent = "  ".repeat(depth.saturating_sub(1).min(MAX_HTML_RENDER_INDENT));
+                let line = format!("{indent}{prefix}{trimmed}");
+                out.push_section(Some("list_item"), line);
             }
-        };
+        }
+    };
 
+    #[allow(clippy::too_many_arguments)]
     let push_text = |chunk: &str,
                      in_title: bool,
+                     in_pre: bool,
                      title: &mut String,
                      heading_level: Option<usize>,
                      heading_buf: &mut String,
                      active_link: &mut Option<(String, String)>,
                      current_cell: &mut Option<String>,
                      active_list_item: &mut Option<(usize, String, String)>,
-                     para_buf: &mut String| {
+                     para_buf: &mut String,
+                     remaining_out: usize| {
         if in_title {
-            title.push_str(chunk);
+            push_bounded(title, chunk, title_cap, true);
             return;
         }
+        if remaining_out == 0 {
+            return;
+        }
+        let buf_cap = remaining_out.saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
         if let Some((_, link_text)) = active_link.as_mut() {
-            link_text.push_str(chunk);
+            push_bounded(link_text, chunk, buf_cap, true);
         }
         if let Some(cell) = current_cell.as_mut() {
-            cell.push_str(chunk);
+            push_bounded(cell, chunk, buf_cap, true);
             return;
         }
         if heading_level.is_some() {
-            heading_buf.push_str(chunk);
+            push_bounded(heading_buf, chunk, buf_cap, true);
             return;
         }
         if let Some((_, _, li_text)) = active_list_item.as_mut() {
-            li_text.push_str(chunk);
+            push_bounded(li_text, chunk, buf_cap, true);
             return;
         }
-        para_buf.push_str(chunk);
+        push_bounded(para_buf, chunk, buf_cap, !in_pre);
     };
 
     for tok in tokens {
+        if out.is_full() {
+            break;
+        }
         match tok {
             HtmlToken::Text(raw) => {
                 let decoded_text = decode_html_entities(&raw);
                 push_text(
                     &decoded_text,
                     in_title,
+                    in_pre,
                     &mut title,
                     heading_level,
                     &mut heading_buf,
@@ -180,6 +294,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                     &mut current_cell,
                     &mut active_list_item,
                     &mut para_buf,
+                    out.remaining(),
                 );
             }
             HtmlToken::StartTag { name, attrs } => {
@@ -194,75 +309,100 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                         in_title = true;
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                         let lvl = name[1..].parse::<usize>().unwrap_or(1);
                         heading_level = Some(lvl);
                         heading_buf.clear();
                     }
                     "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                     }
                     "blockquote" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
-                        blockquote_depth += 1;
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
+                        blockquote_depth = blockquote_depth.saturating_add(1);
                     }
                     "br" => {
                         if current_cell.is_some() {
                             if let Some(c) = current_cell.as_mut() {
-                                c.push(' ');
+                                let buf_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+                                push_bounded(c, " ", buf_cap, true);
                             }
                         } else if in_pre {
-                            para_buf.push('\n');
+                            let buf_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+                            push_bounded(&mut para_buf, "\n", buf_cap, false);
                         } else {
-                            flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                            flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                         }
                     }
                     "hr" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
-                        out_sections.push("---".to_string());
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
+                        out.push_section(None, "---".to_string());
                     }
                     "ul" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
-                        list_stack.push(ListKind::Unordered);
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
+                        if list_stack.len() < MAX_HTML_NESTING_DEPTH {
+                            list_stack.push(ListKind::Unordered);
+                        } else {
+                            list_overflow_depth = list_overflow_depth.saturating_add(1);
+                        }
                     }
                     "ol" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
-                        list_stack.push(ListKind::Ordered(1));
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
+                        if list_stack.len() < MAX_HTML_NESTING_DEPTH {
+                            list_stack.push(ListKind::Ordered(1));
+                        } else {
+                            list_overflow_depth = list_overflow_depth.saturating_add(1);
+                        }
                     }
                     "li" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        let depth = list_stack.len().max(1);
-                        let prefix = match list_stack.last_mut() {
-                            Some(ListKind::Unordered) | None => "- ".to_string(),
-                            Some(ListKind::Ordered(n)) => {
-                                let cur = *n;
-                                *n += 1;
-                                format!("{cur}. ")
+                        flush_list_item(&mut active_list_item, &mut out);
+                        let depth = list_stack.len().saturating_add(list_overflow_depth).max(1);
+                        let prefix = if list_overflow_depth > 0 {
+                            "- ".to_string()
+                        } else {
+                            match list_stack.last_mut() {
+                                Some(ListKind::Unordered) | None => "- ".to_string(),
+                                Some(ListKind::Ordered(n)) => {
+                                    let cur = *n;
+                                    *n += 1;
+                                    format!("{cur}. ")
+                                }
                             }
                         };
                         active_list_item = Some((depth, prefix, String::new()));
                     }
                     "table" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                         in_table = true;
                         current_table_rows.clear();
+                        current_row = None;
+                        current_cell = None;
+                        table_est_bytes = 0;
                     }
                     "tr" if in_table => {
-                        current_row = Some(Vec::new());
+                        let table_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+                        if table_est_bytes < table_cap {
+                            current_row = Some(Vec::new());
+                        } else {
+                            current_row = None;
+                        }
                     }
                     "th" | "td" if in_table => {
-                        current_cell = Some(String::new());
+                        let table_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+                        if current_row.is_some() && table_est_bytes < table_cap {
+                            current_cell = Some(String::new());
+                        }
                     }
                     "pre" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_list_item(&mut active_list_item, &mut out);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                         in_pre = true;
                     }
                     "code" => {
@@ -271,6 +411,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                             push_text(
                                 "`",
                                 in_title,
+                                in_pre,
                                 &mut title,
                                 heading_level,
                                 &mut heading_buf,
@@ -278,6 +419,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                                 &mut current_cell,
                                 &mut active_list_item,
                                 &mut para_buf,
+                                out.remaining(),
                             );
                         }
                     }
@@ -310,6 +452,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                             push_text(
                                 &tag,
                                 in_title,
+                                in_pre,
                                 &mut title,
                                 heading_level,
                                 &mut heading_buf,
@@ -317,6 +460,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                                 &mut current_cell,
                                 &mut active_list_item,
                                 &mut para_buf,
+                                out.remaining(),
                             );
                         }
                     }
@@ -341,7 +485,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                         if let Some(lvl) = heading_level.take() {
                             let text = collapse_inline_whitespace(&heading_buf);
                             heading_buf.clear();
-                            if !text.is_empty() {
+                            if !text.is_empty() && !out.is_full() {
                                 let rendered = match opts.heading_style {
                                     HeadingStyle::Markdown => format!("{} {text}", "#".repeat(lvl)),
                                     HeadingStyle::Underline => {
@@ -350,39 +494,45 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                                     }
                                     HeadingStyle::Plain => text,
                                 };
-                                blocks.push(HtmlBlock {
-                                    kind: "heading".to_string(),
-                                    text: rendered.clone(),
-                                });
-                                out_sections.push(rendered);
+                                out.push_section(Some("heading"), rendered);
                             }
                         }
                     }
                     "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" => {
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                     }
                     "blockquote" => {
-                        flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
+                        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
                         blockquote_depth = blockquote_depth.saturating_sub(1);
                     }
                     "ul" | "ol" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-                        list_stack.pop();
+                        flush_list_item(&mut active_list_item, &mut out);
+                        if list_overflow_depth > 0 {
+                            list_overflow_depth -= 1;
+                        } else {
+                            list_stack.pop();
+                        }
                     }
                     "li" => {
-                        flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
+                        flush_list_item(&mut active_list_item, &mut out);
                     }
                     "th" | "td" if in_table => {
                         if let Some(cell) = current_cell.take()
                             && let Some(row) = current_row.as_mut()
                         {
-                            row.push(collapse_inline_whitespace(&cell));
+                            let table_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+                            if table_est_bytes < table_cap {
+                                let collapsed = collapse_inline_whitespace(&cell);
+                                table_est_bytes = table_est_bytes.saturating_add(collapsed.len().max(3) + 3);
+                                row.push(collapsed);
+                            }
                         }
                     }
                     "tr" if in_table => {
                         if let Some(row) = current_row.take()
                             && !row.is_empty()
                         {
+                            table_est_bytes = table_est_bytes.saturating_add(4);
                             current_table_rows.push(row);
                         }
                     }
@@ -393,26 +543,23 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                         {
                             current_table_rows.push(row);
                         }
+                        current_cell = None;
                         if !current_table_rows.is_empty() {
-                            let rendered = render_pipe_table(&current_table_rows, &opts.table_cell_separator);
-                            blocks.push(HtmlBlock {
-                                kind: "table".to_string(),
-                                text: rendered.clone(),
-                            });
-                            out_sections.push(rendered);
+                            let rem = out.remaining();
+                            if rem > 0 {
+                                let rendered = render_pipe_table(&current_table_rows, &opts.table_cell_separator, rem);
+                                out.push_section(Some("table"), rendered);
+                            }
                             current_table_rows.clear();
                         }
+                        table_est_bytes = 0;
                     }
                     "pre" => {
                         in_pre = false;
                         let raw_pre = para_buf.trim_matches('\n').to_string();
                         para_buf.clear();
-                        if !raw_pre.is_empty() {
-                            blocks.push(HtmlBlock {
-                                kind: "pre".to_string(),
-                                text: raw_pre.clone(),
-                            });
-                            out_sections.push(raw_pre);
+                        if !raw_pre.is_empty() && !out.is_full() {
+                            out.push_section(Some("pre"), raw_pre);
                         }
                     }
                     "code" => {
@@ -421,6 +568,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                             push_text(
                                 "`",
                                 in_title,
+                                in_pre,
                                 &mut title,
                                 heading_level,
                                 &mut heading_buf,
@@ -428,28 +576,38 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                                 &mut current_cell,
                                 &mut active_list_item,
                                 &mut para_buf,
+                                out.remaining(),
                             );
                         }
                     }
                     "a" => {
                         if let Some((href, link_text)) = active_link.take() {
                             let idx = if let Some(&existing) = link_index_by_href.get(&href) {
-                                existing
-                            } else {
+                                Some(existing)
+                            } else if links_bytes < links_cap {
                                 let next = links.len() + 1;
+                                let cleaned_text = collapse_inline_whitespace(&link_text);
+                                links_bytes = links_bytes
+                                    .saturating_add(href.len())
+                                    .saturating_add(cleaned_text.len());
                                 link_index_by_href.insert(href.clone(), next);
                                 links.push(HtmlLink {
                                     index: next,
-                                    text: collapse_inline_whitespace(&link_text),
+                                    text: cleaned_text,
                                     href,
                                 });
-                                next
+                                Some(next)
+                            } else {
+                                None
                             };
-                            if opts.include_link_footnotes {
+                            if opts.include_link_footnotes
+                                && let Some(idx) = idx
+                            {
                                 let marker = format!("[{idx}]");
                                 push_text(
                                     &marker,
                                     in_title,
+                                    in_pre,
                                     &mut title,
                                     heading_level,
                                     &mut heading_buf,
@@ -457,6 +615,7 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
                                     &mut current_cell,
                                     &mut active_list_item,
                                     &mut para_buf,
+                                    out.remaining(),
                                 );
                             }
                         }
@@ -470,104 +629,112 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
         }
     }
 
-    if let Some((href, link_text)) = active_link.take() {
-        let idx = if let Some(&existing) = link_index_by_href.get(&href) {
-            existing
-        } else {
-            let next = links.len() + 1;
-            link_index_by_href.insert(href.clone(), next);
-            links.push(HtmlLink {
-                index: next,
-                text: collapse_inline_whitespace(&link_text),
-                href,
-            });
-            next
-        };
-        if opts.include_link_footnotes {
-            let marker = format!("[{idx}]");
-            push_text(
-                &marker,
-                in_title,
-                &mut title,
-                heading_level,
-                &mut heading_buf,
-                &mut None,
-                &mut current_cell,
-                &mut active_list_item,
-                &mut para_buf,
-            );
-        }
-    }
-
-    if in_table {
-        if let Some(cell) = current_cell.take() {
-            let text = collapse_inline_whitespace(&cell);
-            if let Some(row) = current_row.as_mut() {
-                row.push(text);
+    if !out.is_full() {
+        if let Some((href, link_text)) = active_link.take() {
+            let idx = if let Some(&existing) = link_index_by_href.get(&href) {
+                Some(existing)
+            } else if links_bytes < links_cap {
+                let next = links.len() + 1;
+                let cleaned_text = collapse_inline_whitespace(&link_text);
+                link_index_by_href.insert(href.clone(), next);
+                links.push(HtmlLink {
+                    index: next,
+                    text: cleaned_text,
+                    href,
+                });
+                Some(next)
             } else {
-                current_row = Some(vec![text]);
+                None
+            };
+            if opts.include_link_footnotes
+                && let Some(idx) = idx
+            {
+                let marker = format!("[{idx}]");
+                push_text(
+                    &marker,
+                    in_title,
+                    in_pre,
+                    &mut title,
+                    heading_level,
+                    &mut heading_buf,
+                    &mut None,
+                    &mut current_cell,
+                    &mut active_list_item,
+                    &mut para_buf,
+                    out.remaining(),
+                );
             }
         }
-        if let Some(row) = current_row.take()
-            && !row.is_empty()
-        {
-            current_table_rows.push(row);
-        }
-        if !current_table_rows.is_empty() {
-            let rendered = render_pipe_table(&current_table_rows, &opts.table_cell_separator);
-            blocks.push(HtmlBlock {
-                kind: "table".to_string(),
-                text: rendered.clone(),
-            });
-            out_sections.push(rendered);
-            current_table_rows.clear();
-        }
-    }
 
-    if let Some(lvl) = heading_level.take() {
-        let text = collapse_inline_whitespace(&heading_buf);
-        heading_buf.clear();
-        if !text.is_empty() {
-            let rendered = match opts.heading_style {
-                HeadingStyle::Markdown => format!("{} {text}", "#".repeat(lvl)),
-                HeadingStyle::Underline => {
-                    let ch = if lvl == 1 { '=' } else { '-' };
-                    format!("{text}\n{}", ch.to_string().repeat(text.chars().count().max(3)))
+        if in_table {
+            let table_cap = out.remaining().saturating_add(256).min(MAX_HTML_TEXT_OUTPUT_BYTES);
+            if let Some(cell) = current_cell.take()
+                && table_est_bytes < table_cap
+            {
+                let text = collapse_inline_whitespace(&cell);
+                if let Some(row) = current_row.as_mut() {
+                    row.push(text);
+                } else {
+                    current_row = Some(vec![text]);
                 }
-                HeadingStyle::Plain => text,
-            };
-            blocks.push(HtmlBlock {
-                kind: "heading".to_string(),
-                text: rendered.clone(),
-            });
-            out_sections.push(rendered);
+            }
+            if let Some(row) = current_row.take()
+                && !row.is_empty()
+            {
+                current_table_rows.push(row);
+            }
+            if !current_table_rows.is_empty() {
+                let rem = out.remaining();
+                if rem > 0 {
+                    let rendered = render_pipe_table(&current_table_rows, &opts.table_cell_separator, rem);
+                    out.push_section(Some("table"), rendered);
+                }
+                current_table_rows.clear();
+            }
+        }
+
+        if let Some(lvl) = heading_level.take() {
+            let text = collapse_inline_whitespace(&heading_buf);
+            heading_buf.clear();
+            if !text.is_empty() && !out.is_full() {
+                let rendered = match opts.heading_style {
+                    HeadingStyle::Markdown => format!("{} {text}", "#".repeat(lvl)),
+                    HeadingStyle::Underline => {
+                        let ch = if lvl == 1 { '=' } else { '-' };
+                        format!("{text}\n{}", ch.to_string().repeat(text.chars().count().max(3)))
+                    }
+                    HeadingStyle::Plain => text,
+                };
+                out.push_section(Some("heading"), rendered);
+            }
+        }
+
+        if in_pre {
+            let raw_pre = para_buf.trim_matches('\n').to_string();
+            para_buf.clear();
+            if !raw_pre.is_empty() && !out.is_full() {
+                out.push_section(Some("pre"), raw_pre);
+            }
+        }
+
+        flush_list_item(&mut active_list_item, &mut out);
+        flush_paragraph(&mut para_buf, &mut out, blockquote_depth);
+
+        if opts.include_link_footnotes && !links.is_empty() && !out.is_full() {
+            let rem = out.remaining();
+            let mut refs = String::from("References:\n");
+            for l in &links {
+                if refs.len() >= rem {
+                    break;
+                }
+                let line = format!("[{}] {}\n", l.index, l.href);
+                refs.push_str(&line);
+            }
+            out.push_section(None, refs.trim_end().to_string());
         }
     }
 
-    if in_pre {
-        let raw_pre = para_buf.trim_matches('\n').to_string();
-        para_buf.clear();
-        if !raw_pre.is_empty() {
-            blocks.push(HtmlBlock {
-                kind: "pre".to_string(),
-                text: raw_pre.clone(),
-            });
-            out_sections.push(raw_pre);
-        }
-    }
-
-    flush_list_item(&mut active_list_item, &mut out_sections, &mut blocks);
-    flush_paragraph(&mut para_buf, &mut out_sections, &mut blocks, blockquote_depth);
-
-    if opts.include_link_footnotes && !links.is_empty() {
-        let mut refs = String::from("References:\n");
-        for l in &links {
-            refs.push_str(&format!("[{}] {}\n", l.index, l.href));
-        }
-        out_sections.push(refs.trim_end().to_string());
-    }
-
-    let text = out_sections.join("\n\n");
+    let text = out.out_sections.join("\n\n");
     let word_count = text.split_whitespace().count();
     let title = collapse_inline_whitespace(&title);
 
@@ -575,12 +742,15 @@ pub fn html_to_text(bytes: &[u8], opts: &HtmlAsTextOptions) -> HtmlAsTextOutput 
         title,
         text,
         links,
-        blocks,
+        blocks: out.blocks,
         word_count,
     }
 }
 
-fn render_pipe_table(rows: &[Vec<String>], sep: &str) -> String {
+fn render_pipe_table(rows: &[Vec<String>], sep: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
     let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
     if col_count == 0 {
         return String::new();
@@ -588,24 +758,124 @@ fn render_pipe_table(rows: &[Vec<String>], sep: &str) -> String {
     let mut widths = vec![3usize; col_count];
     for r in rows {
         for (i, cell) in r.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
+            widths[i] = widths[i].max(cell.chars().count()).min(MAX_HTML_TABLE_CELL_PAD);
         }
     }
 
-    let mut lines = Vec::with_capacity(rows.len() + 1);
+    let mut out = String::new();
     for (row_idx, r) in rows.iter().enumerate() {
-        let mut cells = Vec::with_capacity(col_count);
-        for (i, &w) in widths.iter().enumerate() {
-            let val = r.get(i).map(String::as_str).unwrap_or("");
-            cells.push(format!("{:<width$}", val, width = w));
+        let need_nl = !out.is_empty();
+        let rem = max_bytes.saturating_sub(out.len()).saturating_sub(usize::from(need_nl));
+        if rem == 0 {
+            break;
         }
-        lines.push(format!("| {} |", cells.join(sep)));
+        let mut line = String::new();
+        let push_piece = |line: &mut String, piece: &str| -> bool {
+            let avail = rem.saturating_sub(line.len());
+            if avail == 0 {
+                return false;
+            }
+            if piece.len() <= avail {
+                line.push_str(piece);
+                true
+            } else {
+                line.push_str(truncate_utf8(piece, avail));
+                false
+            }
+        };
+
+        let mut ok = push_piece(&mut line, "| ");
+        if ok {
+            for (i, &w) in widths.iter().enumerate() {
+                if i > 0 && !push_piece(&mut line, sep) {
+                    ok = false;
+                    break;
+                }
+                let val = r.get(i).map(String::as_str).unwrap_or("");
+                if !push_piece(&mut line, val) {
+                    ok = false;
+                    break;
+                }
+                let char_len = val.chars().count();
+                if char_len < w {
+                    let pad = w - char_len;
+                    let avail = rem.saturating_sub(line.len());
+                    let take = pad.min(avail);
+                    for _ in 0..take {
+                        line.push(' ');
+                    }
+                    if take < pad {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            ok = push_piece(&mut line, " |");
+        }
+        if line.is_empty() {
+            break;
+        }
+        if need_nl {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        if !ok {
+            break;
+        }
+
         if row_idx == 0 {
-            let dashes: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
-            lines.push(format!("| {} |", dashes.join(sep)));
+            let rem_dash = max_bytes.saturating_sub(out.len()).saturating_sub(1);
+            if rem_dash == 0 {
+                break;
+            }
+            let mut dash_line = String::new();
+            let push_dash = |dash_line: &mut String, piece: &str| -> bool {
+                let avail = rem_dash.saturating_sub(dash_line.len());
+                if avail == 0 {
+                    return false;
+                }
+                if piece.len() <= avail {
+                    dash_line.push_str(piece);
+                    true
+                } else {
+                    dash_line.push_str(truncate_utf8(piece, avail));
+                    false
+                }
+            };
+            let mut dash_ok = push_dash(&mut dash_line, "| ");
+            if dash_ok {
+                for (i, &w) in widths.iter().enumerate() {
+                    if i > 0 && !push_dash(&mut dash_line, sep) {
+                        dash_ok = false;
+                        break;
+                    }
+                    let avail = rem_dash.saturating_sub(dash_line.len());
+                    let take = w.min(avail);
+                    for _ in 0..take {
+                        dash_line.push('-');
+                    }
+                    if take < w {
+                        dash_ok = false;
+                        break;
+                    }
+                }
+            }
+            if dash_ok {
+                dash_ok = push_dash(&mut dash_line, " |");
+            }
+            if dash_line.is_empty() {
+                break;
+            }
+            out.push('\n');
+            out.push_str(&dash_line);
+            if !dash_ok {
+                break;
+            }
         }
     }
-    lines.join("\n")
+    out
 }
 
 fn collapse_inline_whitespace(s: &str) -> String {
@@ -684,10 +954,15 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             if matches!(name.as_str(), "template" | "noscript") {
                 i = skip_nested_raw_element(input, i, &name);
             } else {
-                let close_pat = format!("</{name}");
-                let lower_tail = input[i..].to_ascii_lowercase();
-                if let Some(close_rel) = lower_tail.find(&close_pat) {
-                    let after_name = i + close_rel + close_pat.len();
+                let needle = match name.as_str() {
+                    "script" => b"</script".as_slice(),
+                    _ => b"</style".as_slice(),
+                };
+                if let Some(close_rel) = input.as_bytes()[i..]
+                    .windows(needle.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle))
+                {
+                    let after_name = i + close_rel + needle.len();
                     if let Some(gt_rel) = input[after_name..].find('>') {
                         i = after_name + gt_rel + 1;
                     } else {

@@ -40,7 +40,7 @@ fs2rust/
 ├── Cargo.toml                  # 9-crate workspace (Edition 2024, MSRV 1.89, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & advisory policy
 ├── mcp.json / smithery.yaml    # Standard MCP & Smithery manifests (32 endpoints)
-├── metadata.json               # Machine-readable 24-tool manifest
+├── metadata.json               # Machine-readable 32-tool manifest
 ├── packaging/                  # WinGet & Homebrew manifests
 └── crates/
     ├── fs2rust-core/           # `#![forbid(unsafe_code)]` FileSystemOps trait (OS/Mock), PolicyContext, wildcards, FILETIME
