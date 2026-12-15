@@ -15,6 +15,16 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.15-6c03`)**: [FS2Rust v1 Alpha (2026.12.15-6c03)](https://github.com/TitanHold/fs2rust/releases/tag/2026.12.15-6c03) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`fs2rust-win32.exe`) | Cross-Platform Iced 0.14 (`fs2rust-iced`) |
+| :---: | :---: |
+| ![fs2rust Win32 GUI](docs/screenshots/fs2rust-win32.png) | ![fs2rust Iced GUI](docs/screenshots/fs2rust-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 **`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`fs2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback).
