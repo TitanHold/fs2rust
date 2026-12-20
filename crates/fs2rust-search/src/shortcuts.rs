@@ -1388,23 +1388,27 @@ impl ActionCommand for ShortcutsFixAction {
         let updated = parsed.with_updated_target(new_target, new_working_dir, new_arguments);
         let serialized = updated.to_bytes().map_err(McpToolError::from)?;
 
+        let mut before_state = json!({
+            "shortcut_path": shortcut_path_str,
+            "old_target": old_resolved.target_path,
+            "old_working_dir": parsed.string_data.working_dir,
+            "old_arguments": parsed.string_data.cmd_args,
+            "original_bytes_len": bytes.len(),
+            "original_sha256": hex::encode(Sha256::digest(&bytes)),
+        });
+        if !dry_run && let Some(obj) = before_state.as_object_mut() {
+            obj.insert("original_bytes_hex".to_string(), json!(hex::encode(&bytes)));
+        }
+
         let snapshot = RollbackSnapshot::new(
             self.command_id(),
             shortcut_path_str,
-            json!({
-                "shortcut_path": shortcut_path_str,
-                "old_target": old_resolved.target_path,
-                "old_working_dir": parsed.string_data.working_dir,
-                "old_arguments": parsed.string_data.cmd_args,
-                "original_bytes_len": bytes.len(),
-                "original_sha256": hex::encode(Sha256::digest(&bytes)),
-                "original_bytes_hex": hex::encode(&bytes),
-            }),
+            before_state,
             format!(
                 "Write original_bytes_hex back to '{shortcut_path_str}' or call shortcuts_fix_target with new_target='{}'",
                 old_resolved.target_path
             ),
-            true,
+            !dry_run,
         );
 
         if dry_run {
@@ -1613,6 +1617,8 @@ impl ActionCommand for ShortcutsDeleteAction {
             let skip_valid = only_if_broken && target_exists;
             let (bytes_len, sha256, bytes_hex) = if skip_valid {
                 (bytes.len(), String::new(), String::new())
+            } else if dry_run {
+                (bytes.len(), hex::encode(Sha256::digest(&bytes)), String::new())
             } else {
                 (bytes.len(), hex::encode(Sha256::digest(&bytes)), hex::encode(&bytes))
             };
@@ -1631,14 +1637,17 @@ impl ActionCommand for ShortcutsDeleteAction {
             .iter()
             .filter(|p| !p.skip_valid)
             .map(|p| {
-                json!({
+                let mut entry = json!({
                     "shortcut_path": p.path_str,
                     "target_path": p.target_path,
                     "target_exists": p.target_exists,
                     "original_bytes_len": p.bytes_len,
                     "original_sha256": p.sha256,
-                    "original_bytes_hex": p.bytes_hex,
-                })
+                });
+                if !dry_run && let Some(obj) = entry.as_object_mut() {
+                    obj.insert("original_bytes_hex".to_string(), json!(p.bytes_hex));
+                }
+                entry
             })
             .collect();
         let target_label = if target_paths.len() == 1 {
@@ -1651,7 +1660,7 @@ impl ActionCommand for ShortcutsDeleteAction {
             target_label,
             json!({ "shortcuts": before_deleted }),
             "Recreate deleted .lnk file(s) from original_bytes_hex in before_state.shortcuts",
-            true,
+            !dry_run,
         );
 
         let mut deleted = 0usize;

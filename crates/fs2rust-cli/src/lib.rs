@@ -14,7 +14,7 @@ use fs2rust_data::{
 };
 use fs2rust_mcp::{
     SuiteWiring, build_suite_wiring, build_synthetic_suite_wiring, print_tools_manifest_json, registry_from_wiring,
-    serve_mcp_stdio,
+    serve_mcp_stdio_with_rollback_dir,
 };
 use fs2rust_ntfs::{
     AlternateStreamConfig, AlternateStreamViewProvider, AppReadWriteConfig, AppReadWriteCounterProvider,
@@ -462,6 +462,9 @@ pub struct McpArgs {
     /// Enable mutating actions (still requires confirm_destructive=true per call)
     #[arg(long)]
     pub allow_mutating: bool,
+    /// Optional directory for persistent *.rollback.json snapshot storage
+    #[arg(long = "rollback-dir", value_name = "PATH")]
+    pub rollback_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -702,8 +705,9 @@ fn run_search(cli: &Cli, sub: &SearchSub) -> Result<()> {
                 return emit_provider_output(cli, p.as_ref());
             }
             let source = match args.source.as_str() {
+                "newest_file_only" => FolderTimeSource::NewestFileOnly,
                 "newest_file_or_subdir" => FolderTimeSource::NewestFileOrSubdir,
-                _ => FolderTimeSource::NewestFileOnly,
+                other => bail!("invalid --source '{other}': expected 'newest_file_only' or 'newest_file_or_subdir'"),
             };
             let cfg = FolderTimeUpdateConfig {
                 root: args.root.clone().unwrap_or_else(|| PathBuf::from(".")),
@@ -1093,7 +1097,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
                 println!("{}", print_tools_manifest_json(policy, cli.offline, Vec::new())?);
                 return Ok(());
             }
-            serve_mcp_stdio(policy, cli.offline, Vec::new())
+            serve_mcp_stdio_with_rollback_dir(policy, cli.offline, Vec::new(), args.rollback_dir.clone())
         }
         Commands::Gui(args) => launch_sibling_gui(args.iced),
         Commands::Action(args) => {
@@ -1118,13 +1122,14 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Export(args) => {
+            let _ = args.all;
             let out_dir = cli
                 .export
                 .clone()
                 .context("export requires --export <DIRECTORY> (or -o <DIRECTORY>)")?;
             let fmt = ExportFormat::parse(&cli.format)?;
             let opts = default_export_options(None);
-            let wiring = build_suite_wiring(cli.offline || args.all, Vec::new());
+            let wiring = build_suite_wiring(cli.offline, Vec::new());
             let mut tables = Vec::with_capacity(wiring.providers.len());
             for p in &wiring.providers {
                 if let Ok(data) = p.query(&TableQuery::default()) {

@@ -487,6 +487,17 @@ impl PolicyContext {
     }
 }
 
+#[cfg(windows)]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FileAttributes::REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
 fn strip_windows_verbatim(raw: &str) -> String {
     #[cfg(windows)]
     {
@@ -701,7 +712,22 @@ where
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(lexical.components().next_back(), Some(Component::Normal(_))) {
-                    lexical.pop();
+                    if let Ok(meta) = std::fs::symlink_metadata(&lexical)
+                        && is_symlink_or_reparse(&meta)
+                    {
+                        let canon = std::fs::canonicalize(&lexical).map_err(|err| {
+                            FsError::PolicyDenied(format!(
+                                "cannot traverse '..' through dangling or unresolvable link '{}': {err}",
+                                lexical.display()
+                            ))
+                        })?;
+                        lexical = PathBuf::from(strip_windows_verbatim(&canon.to_string_lossy()));
+                        if matches!(lexical.components().next_back(), Some(Component::Normal(_))) {
+                            lexical.pop();
+                        }
+                    } else {
+                        lexical.pop();
+                    }
                 } else if lexical.as_os_str().is_empty()
                     || matches!(lexical.components().next_back(), Some(Component::ParentDir))
                 {
@@ -1250,6 +1276,83 @@ mod tests {
             let inside_ads = PathBuf::from(format!("{}:ok_stream", inside_link.display()));
             assert!(ads_policy.check_path_allowed(&inside_ads).is_ok());
             let _ = std::fs::remove_dir(&inside_link);
+        }
+    }
+
+    #[test]
+    fn policy_context_rejects_symlink_and_dangling_parent_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let allowed_sub = allowed.join("sub");
+        let outside = tmp.path().join("outside");
+        let outside_sub = outside.join("sub");
+        std::fs::create_dir_all(&allowed_sub).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        let policy = PolicyContext {
+            allowed_roots: vec![allowed.clone()],
+            ..PolicyContext::allow_mutating(false, true)
+        };
+
+        let make_dir_link = |link: &Path, target: &Path| -> bool {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+        };
+
+        // 1. Out-of-root link followed by `..` must resolve link target first and be denied
+        let escape_link = allowed.join("escape_link");
+        if make_dir_link(&escape_link, &outside_sub) {
+            let parent_escape = escape_link.join("..").join("secret.txt");
+            assert!(
+                matches!(policy.check_path_allowed(&parent_escape), Err(FsError::PolicyDenied(_))),
+                "expected PolicyDenied for symlink/junction + '..' escape: {}",
+                parent_escape.display()
+            );
+
+            // Multi-level traversal through real child inside target: allowed/escape_link/nested/../../secret.txt
+            let nested = outside_sub.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let multi_escape = escape_link.join("nested").join("..").join("..").join("secret.txt");
+            assert!(
+                matches!(policy.check_path_allowed(&multi_escape), Err(FsError::PolicyDenied(_))),
+                "expected PolicyDenied for multi-level symlink/junction + '..' escape: {}",
+                multi_escape.display()
+            );
+
+            // 2. Dangling link followed by `..` must also be denied rather than popped lexically
+            std::fs::remove_dir_all(&outside_sub).unwrap();
+            let dangling_escape = escape_link.join("..").join("file.txt");
+            assert!(
+                matches!(
+                    policy.check_path_allowed(&dangling_escape),
+                    Err(FsError::PolicyDenied(_))
+                ),
+                "expected PolicyDenied for dangling link + '..': {}",
+                dangling_escape.display()
+            );
+            let _ = std::fs::remove_dir(&escape_link).or_else(|_| std::fs::remove_file(&escape_link));
+        }
+
+        // 3. In-root link followed by `..` staying inside allowed_roots remains allowed
+        let inside_link = allowed.join("inside_link");
+        if make_dir_link(&inside_link, &allowed_sub) {
+            let safe_parent = inside_link.join("..").join("ok.txt");
+            assert!(
+                policy.check_path_allowed(&safe_parent).is_ok(),
+                "expected in-root link + '..' staying in root to succeed: {}",
+                safe_parent.display()
+            );
+            let _ = std::fs::remove_dir(&inside_link).or_else(|_| std::fs::remove_file(&inside_link));
         }
     }
 }

@@ -145,7 +145,7 @@ impl FoldersReportProvider {
             for _ in 0..threads {
                 s.spawn(|| {
                     loop {
-                        let next: Option<FileEntry> = queue.lock().expect("folders queue poisoned").pop_front();
+                        let next: Option<FileEntry> = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some(dir_entry) = next else {
                             break;
                         };
@@ -164,13 +164,13 @@ impl FoldersReportProvider {
                             &mut ancestors,
                             &mut collected,
                         );
-                        all_stats.lock().expect("folders stats poisoned").extend(collected);
+                        all_stats.lock().unwrap_or_else(|e| e.into_inner()).extend(collected);
                     }
                 });
             }
         });
 
-        let mut stats = all_stats.into_inner().expect("folders stats poisoned");
+        let mut stats = all_stats.into_inner().unwrap_or_else(|e| e.into_inner());
         let depth1_sum: u64 = stats.iter().filter(|s| s.depth == 1).map(|s| s.total_size_bytes).sum();
         let root_total = depth1_sum + root_direct_files.total_size_bytes;
 

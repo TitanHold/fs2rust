@@ -383,13 +383,10 @@ impl ActionCommand for DriveLetterAssignAction {
                     .map_err(|e| McpToolError::InvalidParams(format!("invalid previous_mapping in snapshot: {e}")))?,
             ),
         };
-        if let Some(prev) = &previous_mapping
-            && prev.volume_guid.trim().is_empty()
-        {
-            return Err(McpToolError::InvalidParams(
-                "previous_mapping.volume_guid is empty; cannot restore previous mapping".to_string(),
-            ));
-        }
+        let prev_volume_guid = match &previous_mapping {
+            Some(prev) => Some(validate_volume_guid_path(&prev.volume_guid).map_err(McpToolError::from)?),
+            None => None,
+        };
 
         let current = self.backend.list_drive_letters().ok().and_then(|entries| {
             entries
@@ -414,7 +411,7 @@ impl ActionCommand for DriveLetterAssignAction {
             }));
         }
 
-        if let Some(prev) = previous_mapping {
+        if let Some(restored_guid) = prev_volume_guid {
             if current.is_some() {
                 self.backend
                     .delete_volume_mount_point(&mount_point)
@@ -423,7 +420,7 @@ impl ActionCommand for DriveLetterAssignAction {
                 let _ = self.backend.delete_volume_mount_point(&mount_point);
             }
             self.backend
-                .set_volume_mount_point(&mount_point, &prev.volume_guid)
+                .set_volume_mount_point(&mount_point, &restored_guid)
                 .map_err(McpToolError::from)?;
             Ok(json!({
                 "mode": "rolled_back",
@@ -431,7 +428,7 @@ impl ActionCommand for DriveLetterAssignAction {
                 "snapshot_id": snapshot.snapshot_id,
                 "mount_point": mount_point,
                 "operation": operation,
-                "restored_volume_guid": prev.volume_guid,
+                "restored_volume_guid": restored_guid,
             }))
         } else {
             self.backend
@@ -599,11 +596,7 @@ impl ActionCommand for DriveLetterRemoveAction {
                 "snapshot before_state.previous_mapping is null; cannot restore drive letter".to_string(),
             )
         })?;
-        if prev.volume_guid.trim().is_empty() {
-            return Err(McpToolError::InvalidParams(
-                "previous_mapping.volume_guid is empty; cannot restore drive letter".to_string(),
-            ));
-        }
+        let restored_guid = validate_volume_guid_path(&prev.volume_guid).map_err(McpToolError::from)?;
 
         let current = self.backend.list_drive_letters().ok().and_then(|entries| {
             entries
@@ -618,12 +611,12 @@ impl ActionCommand for DriveLetterRemoveAction {
                 "snapshot_id": snapshot.snapshot_id,
                 "mount_point": mount_point,
                 "current_mapping": current,
-                "restore_volume_guid": prev.volume_guid,
+                "restore_volume_guid": restored_guid,
             }));
         }
 
         self.backend
-            .set_volume_mount_point(&mount_point, &prev.volume_guid)
+            .set_volume_mount_point(&mount_point, &restored_guid)
             .map_err(McpToolError::from)?;
 
         Ok(json!({
@@ -631,7 +624,7 @@ impl ActionCommand for DriveLetterRemoveAction {
             "action": self.command_id(),
             "snapshot_id": snapshot.snapshot_id,
             "mount_point": mount_point,
-            "restored_volume_guid": prev.volume_guid,
+            "restored_volume_guid": restored_guid,
         }))
     }
 }

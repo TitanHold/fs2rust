@@ -654,3 +654,90 @@ fn metadata_smithery_and_mcp_json_match_live_32_tool_registry() {
     assert_eq!(server["command"], json!("fs2rust"));
     assert_eq!(server["args"], json!(["mcp"]));
 }
+
+#[test]
+fn cli_export_all_respects_offline_flag_and_folder_time_validates_source() {
+    let bin = env!("CARGO_BIN_EXE_fs2rust");
+    let tmp = tempdir().unwrap();
+
+    // 1. --offline export --all emits all 24 synthetic tables + custody manifest
+    let offline_dir = tmp.path().join("offline_bundle");
+    let offline_run = Command::new(bin)
+        .args([
+            "--offline",
+            "--format",
+            "json",
+            "-o",
+            offline_dir.to_str().unwrap(),
+            "export",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        offline_run.status.success(),
+        "offline export failed: {}",
+        String::from_utf8_lossy(&offline_run.stderr)
+    );
+    let offline_addr = fs::read_to_string(offline_dir.join("fs2rust_data_addr_view.json")).unwrap();
+    assert!(offline_addr.contains("Ada Lovelace"));
+    assert!(offline_dir.join("custody_manifest.json").is_file());
+
+    // 2. Live export --all (without --offline) must NOT inject synthetic mock fixtures
+    let work_dir = tmp.path().join("empty_cwd");
+    fs::create_dir_all(&work_dir).unwrap();
+    let live_dir = tmp.path().join("live_bundle");
+    let live_run = Command::new(bin)
+        .current_dir(&work_dir)
+        .args(["--format", "json", "-o", live_dir.to_str().unwrap(), "export", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        live_run.status.success(),
+        "live export failed: {}",
+        String::from_utf8_lossy(&live_run.stderr)
+    );
+    let live_addr = fs::read_to_string(live_dir.join("fs2rust_data_addr_view.json")).unwrap();
+    assert!(
+        !live_addr.contains("Ada Lovelace"),
+        "live export --all leaked synthetic fixture data: {live_addr}"
+    );
+    assert!(live_dir.join("custody_manifest.json").is_file());
+
+    // 3. Invalid --source in folder-time preview is rejected
+    let bad_source = Cli::try_parse_from([
+        "fs2rust",
+        "search",
+        "folder-time",
+        "--root",
+        work_dir.to_str().unwrap(),
+        "--source",
+        "invalid_mode",
+    ])
+    .unwrap();
+    let err = run_cli(bad_source).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid --source"),
+        "unexpected error for invalid --source: {err}"
+    );
+}
+
+#[test]
+fn cli_mcp_parses_rollback_dir_flag() {
+    let parsed = Cli::try_parse_from([
+        "fs2rust",
+        "mcp",
+        "--allow-mutating",
+        "--rollback-dir",
+        "/tmp/fs2rust-rb",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Mcp(McpArgs {
+            tools: false,
+            allow_mutating: true,
+            rollback_dir: Some(ref p),
+        })) if p == &std::path::PathBuf::from("/tmp/fs2rust-rb")
+    ));
+}
