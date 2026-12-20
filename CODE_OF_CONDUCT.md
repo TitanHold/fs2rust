@@ -51,4 +51,4 @@ an individual is officially representing the community in public spaces.
 ## Contact
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the project maintainers via GitHub Security Advisories or issues.
+reported to the project maintainers to the community leaders responsible for enforcement at `conduct@titanhold.ca` (matching `TitanHold/.github/CODE_OF_CONDUCT.md`). Do not report code-of-conduct incidents through public GitHub issues.

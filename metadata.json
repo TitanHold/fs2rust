@@ -23,8 +23,7 @@
   "target_mode": "dual",
   "supported_os": [
     "windows",
-    "linux",
-    "macos"
+    "linux"
   ],
   "requires_elevation_live": true,
   "offline_args": [
@@ -43,8 +42,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -73,8 +71,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -103,8 +100,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": null
@@ -144,8 +140,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Requires real-time OS filesystem notification APIs (ETW/ReadDirectoryChangesW/inotify/fsevents)."
@@ -159,8 +154,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Requires real-time OS directory watching subsystems."
@@ -176,8 +170,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -193,8 +186,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -210,8 +202,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -227,8 +218,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -244,8 +234,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -261,8 +250,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -278,8 +266,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -295,8 +282,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -312,8 +298,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -329,8 +314,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -346,8 +330,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -376,8 +359,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -393,8 +375,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -410,8 +391,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": null
@@ -438,8 +418,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Modifies live target file timestamps."
@@ -479,8 +458,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Modifies live directory timestamps."
