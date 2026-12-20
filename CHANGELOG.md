@@ -6,6 +6,7 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `Y
 ## [Unreleased]
 
 ### Added & Changed
+- **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Schema Parity, `guap/rollback` & Mid-Flight Batch Recovery**:
   - Added `--rollback-dir <PATH>` on `fs2rust-mcp` for persistent `*.rollback.json` receipts, advertised `capabilities.experimental.guapRollback = true`, and enforced `-32003` policy precedence ahead of `-32602` JSON Schema validation.
   - Aligned `bulk_file_time_apply` schemas so `set_attributes` and `clear_attributes` accept both flag strings and string arrays (`["array", "string"]`), and fixed `fs2rust-cli` `folder_time_update_apply` dispatch to omit unset `max_depth` (`null`) fields.
