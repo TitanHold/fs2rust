@@ -488,16 +488,19 @@ impl ActionCommand for AlternateStreamDeleteAction {
             .check_path_allowed(Path::new(&full_stream))
             .map_err(McpToolError::from)?;
 
-        let existing = self
-            .backend
-            .enumerate_ads(std::slice::from_ref(&host_path), false, false)
-            .ok()
-            .and_then(|entries| {
-                entries.into_iter().find(|e| {
-                    e.full_stream_path.eq_ignore_ascii_case(&full_stream)
-                        || e.stream_name.eq_ignore_ascii_case(&norm_stream)
+        let existing = if dry_run {
+            None
+        } else {
+            self.backend
+                .enumerate_ads(std::slice::from_ref(&host_path), false, false)
+                .ok()
+                .and_then(|entries| {
+                    entries.into_iter().find(|e| {
+                        e.full_stream_path.eq_ignore_ascii_case(&full_stream)
+                            || e.stream_name.eq_ignore_ascii_case(&norm_stream)
+                    })
                 })
-            });
+        };
         let snapshot = RollbackSnapshot::non_restorable(
             self.command_id(),
             &full_stream,

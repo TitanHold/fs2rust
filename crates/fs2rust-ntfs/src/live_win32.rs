@@ -23,8 +23,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-    ERROR_JOURNAL_NOT_ACTIVE, ERROR_NO_MORE_ITEMS, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
+    ERROR_JOURNAL_NOT_ACTIVE, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NOT_READY, ERROR_NOT_SUPPORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
@@ -58,7 +59,7 @@ use windows::Win32::System::Ioctl::{
 use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW};
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
 };
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
@@ -251,8 +252,13 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
             data_buf.truncate(data_len as usize);
             let parsed = parse_mounted_device_value(&data_buf);
             map.insert(name, (data_buf, parsed));
+        } else if err != ERROR_MORE_DATA {
+            break;
         }
-        idx += 1;
+        let Some(next_idx) = idx.checked_add(1) else {
+            break;
+        };
+        idx = next_idx;
     }
     map
 }
@@ -904,6 +910,8 @@ pub fn watch_folder_changes(
         if remaining.is_zero() {
             break;
         }
+        // SAFETY: `event.0` is a valid manual-reset event handle; reset before each overlapped request to avoid stale signaled state.
+        let _ = unsafe { ResetEvent(event.0) };
         // SAFETY: `OVERLAPPED` is a POD C struct for which all-zero initialization is valid.
         let mut overlapped: OVERLAPPED = unsafe { zeroed() };
         overlapped.hEvent = event.0;
@@ -932,6 +940,11 @@ pub fn watch_folder_changes(
             let mut bytes_ret = 0u32;
             // SAFETY: `h_dir.0` and `overlapped` correspond to the signaled `ReadDirectoryChangesW` request.
             if let Err(e) = unsafe { GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, false) } {
+                // SAFETY: Cancel and drain any still-pending async IRP before `overlapped` and `buf` drop on error return.
+                unsafe {
+                    let _ = CancelIoEx(h_dir.0, Some(&overlapped));
+                    let _ = GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, true);
+                }
                 return Err(map_windows_core_err("GetOverlappedResult", &e));
             }
             if bytes_ret == 0 {

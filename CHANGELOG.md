@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to `fs2rust` will be documented in this file.
-Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.M.D+<h4>`).
 
 ## [Unreleased]
 
@@ -11,7 +11,7 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `
   - Aligned `bulk_file_time_apply` schemas so `set_attributes` and `clear_attributes` accept both flag strings and string arrays (`["array", "string"]`), and fixed `fs2rust-cli` `folder_time_update_apply` dispatch to omit unset `max_depth` (`null`) fields.
   - Implemented **7** compensating `ActionCommand::rollback()` handlers (`bulk_file_time_apply`, `folder_time_update_apply`, `shortcuts_fix_target`, `shortcuts_delete`, `drive_letter_assign`, `drive_letter_remove`, `property_system_set`), while **1** irreversible action (`alternate_stream_delete`) emits `restorable: false` snapshots.
   - Added automatic reverse-order **mid-flight batch rollback on partial failure** in `shortcuts_delete`, `bulk_file_time_apply`, and `folder_time_update_apply`.
-- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
+- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4>`) tags with protected `release-approval` environments.
 
 ## [0.1.0] - 2026-11-24
 ### Added

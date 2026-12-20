@@ -576,6 +576,13 @@ fn shortcuts_view_parses_unicode_ansi_env_darwin_and_fixes_broken_lnk() {
         )
         .unwrap();
     assert_eq!(dry["mode"], "dry_run");
+    assert!(
+        dry["rollback_snapshot"]["before_state"]
+            .get("original_bytes_hex")
+            .is_none(),
+        "dry_run preview must not leak raw shortcut bytes"
+    );
+    assert_eq!(dry["rollback_snapshot"]["restorable"], false);
     assert_eq!(
         provider.query(&TableQuery::default()).unwrap().rows[0].cells[2],
         CellValue::Bool(false)

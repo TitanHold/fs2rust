@@ -273,7 +273,7 @@ impl SearchFilesProvider {
                 s.spawn(|| {
                     loop {
                         let batch: Vec<CandidateEntry> = {
-                            let mut q = queue.lock().expect("search queue poisoned");
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                             let take = q.len().min(16);
                             q.drain(..take).collect()
                         };
@@ -293,14 +293,14 @@ impl SearchFilesProvider {
                             }
                         }
                         if !local_out.is_empty() {
-                            results.lock().expect("search results poisoned").extend(local_out);
+                            results.lock().unwrap_or_else(|e| e.into_inner()).extend(local_out);
                         }
                     }
                 });
             }
         });
 
-        let mut evaluated = results.into_inner().expect("search results poisoned");
+        let mut evaluated = results.into_inner().unwrap_or_else(|e| e.into_inner());
 
         // Assign deterministic duplicate groups for identical SHA-256 hashes (count >= 2).
         if self.config.group_duplicates {

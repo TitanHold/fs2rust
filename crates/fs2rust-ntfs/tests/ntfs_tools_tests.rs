@@ -1330,3 +1330,55 @@ fn propsys_1sps_rejects_corrupt_magic_and_truncated_entries() {
         Err(FsError::Parse(_))
     ));
 }
+
+#[test]
+fn drive_letter_rollback_rejects_malformed_volume_guid() {
+    let backend = Arc::new(MockNtfsBackend::new());
+    let assign_action = DriveLetterAssignAction::new(Arc::clone(&backend) as Arc<dyn NtfsBackend>);
+    let remove_action = DriveLetterRemoveAction::new(backend as Arc<dyn NtfsBackend>);
+
+    let bad_prev = DriveLetterEntry {
+        drive_letter: r"Z:\".to_string(),
+        drive_type: "Fixed".to_string(),
+        volume_guid: r"\\?\Volume{not-a-valid-guid}\".to_string(),
+        volume_label: "Test".to_string(),
+        filesystem: "NTFS".to_string(),
+        serial_number: "0000-0000".to_string(),
+        total_size: None,
+        free_space: None,
+        device_target: String::new(),
+        partition_scheme: "GPT".to_string(),
+        connected: true,
+        mounted_device_target: None,
+    };
+
+    let assign_snap = guap_mcp::RollbackSnapshot::new(
+        "drive_letter_assign",
+        r"Z:\",
+        json!({
+            "mount_point": r"Z:\",
+            "previous_mapping": bad_prev,
+        }),
+        "restore",
+        true,
+    );
+    assert!(matches!(
+        assign_action.rollback(&assign_snap, true),
+        Err(guap_mcp::McpToolError::InvalidParams(_))
+    ));
+
+    let remove_snap = guap_mcp::RollbackSnapshot::new(
+        "drive_letter_remove",
+        r"Z:\",
+        json!({
+            "mount_point": r"Z:\",
+            "previous_mapping": bad_prev,
+        }),
+        "restore",
+        true,
+    );
+    assert!(matches!(
+        remove_action.rollback(&remove_snap, true),
+        Err(guap_mcp::McpToolError::InvalidParams(_))
+    ));
+}

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -42,9 +43,11 @@ pub fn write_bundle_report(
 ) -> Result<CustodyManifest, ExportError> {
     fs::create_dir_all(out_dir)?;
     let mut leaves = Vec::with_capacity(tables.len());
+    let mut used_filenames: HashSet<String> = HashSet::new();
+    used_filenames.insert("custody_manifest.json".to_string());
 
     for (idx, table) in tables.iter().enumerate() {
-        let safe_id: String = table
+        let cleaned: String = table
             .schema
             .tool_id
             .chars()
@@ -56,7 +59,25 @@ pub fn write_bundle_report(
                 }
             })
             .collect();
-        let file_path = out_dir.join(format!("{safe_id}.{}", format.extension()));
+        let safe_id = if cleaned.is_empty() {
+            "table".to_string()
+        } else {
+            cleaned
+        };
+        let mut counter = 1usize;
+        let filename = loop {
+            let stem = if counter == 1 {
+                safe_id.clone()
+            } else {
+                format!("{safe_id}_{counter}")
+            };
+            let candidate = format!("{stem}.{}", format.extension());
+            if used_filenames.insert(candidate.to_ascii_lowercase()) {
+                break candidate;
+            }
+            counter += 1;
+        };
+        let file_path = out_dir.join(filename);
         let bytes = export_table(table, format, opts)?;
         fs::write(&file_path, &bytes)?;
         leaves.push(CustodyLeaf {
@@ -137,6 +158,28 @@ mod tests {
         assert_eq!(bundle.merkle_root_sha512.len(), 128);
         assert!(bundle_dir.join("search_files.md").is_file());
         assert!(bundle_dir.join("fs2rust_data_csv_file_view.md").is_file());
+        assert!(bundle_dir.join("custody_manifest.json").is_file());
+    }
+
+    #[test]
+    fn bundle_report_deduplicates_case_insensitive_filename_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_dir = tmp.path().join("dedup");
+        let opts = default_export_options(None);
+        let tables = vec![
+            sample_table("Alpha.Tool"),
+            sample_table("alpha/tool"),
+            sample_table("ALPHA_TOOL"),
+            sample_table("custody_manifest"),
+            sample_table(""),
+        ];
+        let manifest = write_bundle_report(&tables, &bundle_dir, ExportFormat::Json, &opts).unwrap();
+        assert_eq!(manifest.artifact_count, 5);
+        assert!(bundle_dir.join("Alpha_Tool.json").is_file());
+        assert!(bundle_dir.join("alpha_tool_2.json").is_file());
+        assert!(bundle_dir.join("ALPHA_TOOL_3.json").is_file());
+        assert!(bundle_dir.join("custody_manifest_2.json").is_file());
+        assert!(bundle_dir.join("table.json").is_file());
         assert!(bundle_dir.join("custody_manifest.json").is_file());
     }
 }

@@ -176,18 +176,18 @@ impl HashFilesProvider {
             for _ in 0..threads.max(1) {
                 s.spawn(|| {
                     loop {
-                        let entry = queue.lock().expect("hash queue poisoned").pop_front();
+                        let entry = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some(entry) = entry else {
                             break;
                         };
                         let res = hash_single_file(entry, algos);
-                        results.lock().expect("hash results poisoned").push(res);
+                        results.lock().unwrap_or_else(|e| e.into_inner()).push(res);
                     }
                 });
             }
         });
 
-        let mut hashed = results.into_inner().expect("hash results poisoned");
+        let mut hashed = results.into_inner().unwrap_or_else(|e| e.into_inner());
         hashed.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
 
         // Group identical files using all enabled digest fields + size.
