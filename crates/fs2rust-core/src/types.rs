@@ -750,6 +750,14 @@ where
             }
             break out;
         }
+        if let Ok(meta) = std::fs::symlink_metadata(&prefix)
+            && is_symlink_or_reparse(&meta)
+        {
+            return Err(FsError::PolicyDenied(format!(
+                "cannot resolve dangling or unresolvable link '{}'",
+                prefix.display()
+            )));
+        }
         match prefix.components().next_back() {
             Some(Component::Normal(seg)) => {
                 let seg_os = seg.to_os_string();
@@ -772,6 +780,14 @@ where
                             push_literal_segment(&mut out, &t);
                         }
                         break out;
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&host_path)
+                        && is_symlink_or_reparse(&meta)
+                    {
+                        return Err(FsError::PolicyDenied(format!(
+                            "cannot resolve dangling or unresolvable link '{}'",
+                            host_path.display()
+                        )));
                     }
                 }
                 tail.push(seg_os);
@@ -1354,5 +1370,81 @@ mod tests {
             );
             let _ = std::fs::remove_dir(&inside_link).or_else(|_| std::fs::remove_file(&inside_link));
         }
+    }
+
+    #[test]
+    fn policy_context_rejects_dangling_symlink_without_parent_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        let outside_sub = outside.join("missing_target");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+
+        let policy = PolicyContext {
+            allowed_roots: vec![allowed.clone()],
+            ..PolicyContext::allow_mutating(false, true)
+        };
+
+        let make_dir_link = |link: &Path, target: &Path| -> bool {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+        };
+
+        // 1. Dangling directory symlink/junction pointing outside allowed_roots (direct path and child path)
+        let dangling_dir = allowed.join("dangling_dir");
+        if make_dir_link(&dangling_dir, &outside_sub) {
+            std::fs::remove_dir_all(&outside_sub).unwrap();
+            assert!(
+                matches!(policy.check_path_allowed(&dangling_dir), Err(FsError::PolicyDenied(_))),
+                "expected PolicyDenied for dangling link itself: {}",
+                dangling_dir.display()
+            );
+            let child_under_dangling = dangling_dir.join("new_file.txt");
+            assert!(
+                matches!(
+                    policy.check_path_allowed(&child_under_dangling),
+                    Err(FsError::PolicyDenied(_))
+                ),
+                "expected PolicyDenied for child under dangling link: {}",
+                child_under_dangling.display()
+            );
+            #[cfg(windows)]
+            {
+                let dangling_ads = PathBuf::from(format!("{}:evil_stream", dangling_dir.display()));
+                assert!(
+                    matches!(policy.check_path_allowed(&dangling_ads), Err(FsError::PolicyDenied(_))),
+                    "expected PolicyDenied for ADS on dangling junction: {}",
+                    dangling_ads.display()
+                );
+            }
+            let _ = std::fs::remove_dir(&dangling_dir).or_else(|_| std::fs::remove_file(&dangling_dir));
+        }
+
+        // 2. Direct dangling file symlink pointing to a nonexistent file outside allowed_roots (Unix)
+        #[cfg(unix)]
+        {
+            let dangling_file = allowed.join("dangling_file.lnk");
+            let outside_target = outside.join("created_outside.txt");
+            std::os::unix::fs::symlink(&outside_target, &dangling_file).unwrap();
+            assert!(
+                matches!(policy.check_path_allowed(&dangling_file), Err(FsError::PolicyDenied(_))),
+                "expected PolicyDenied for dangling file symlink: {}",
+                dangling_file.display()
+            );
+            let _ = std::fs::remove_file(&dangling_file);
+        }
+
+        // 3. Normal nonexistent file inside allowed_roots remains allowed
+        assert!(policy.check_path_allowed(&allowed.join("legit_new_file.txt")).is_ok());
     }
 }
