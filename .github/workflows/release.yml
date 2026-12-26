@@ -49,6 +49,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Checkout pinned shared guap-kit workspace
         shell: bash
@@ -96,6 +98,17 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+
+      - name: Install cargo-deny
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+
+      - name: Audit advisories, bans, licenses, and sources
+        if: runner.os == 'Linux'
+        run: cargo deny --locked check advisories bans licenses sources
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace --locked
 
       - name: Build Release Binaries (x86_64 Windows MSVC Stack + CFG + CET + Static CRT)
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -164,6 +177,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download all build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -218,9 +233,15 @@ jobs:
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
         run: |
           CLEAN_REVIEW_ID="${INPUT_SANDBOX_REVIEW_ID//[[:space:]]/}"
-          if [ "$IS_DRAFT" = "false" ] && [ -z "$CLEAN_REVIEW_ID" ]; then
-            echo "::error::Non-draft release requires a non-empty sandbox_review_id from an approved Windows Sandbox review."
-            exit 1
+          if [ "$IS_DRAFT" = "false" ]; then
+            if [ -z "$CLEAN_REVIEW_ID" ]; then
+              echo "::error::Non-draft release requires a non-empty sandbox_review_id from an approved Windows Sandbox review."
+              exit 1
+            fi
+            if [[ ! "$CLEAN_REVIEW_ID" =~ ^[A-Za-z0-9._:/-]{6,128}$ ]]; then
+              echo "::error::Invalid sandbox_review_id format '$CLEAN_REVIEW_ID'."
+              exit 1
+            fi
           fi
           REVIEW_ID="${CLEAN_REVIEW_ID:-pending-draft-review}"
           {

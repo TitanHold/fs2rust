@@ -79,7 +79,7 @@ pub fn write_bundle_report(
         };
         let file_path = out_dir.join(filename);
         let bytes = export_table(table, format, opts)?;
-        fs::write(&file_path, &bytes)?;
+        write_bytes_no_symlink_atomic(&file_path, &bytes)?;
         leaves.push(CustodyLeaf {
             index: idx,
             path: file_path.display().to_string(),
@@ -93,6 +93,64 @@ pub fn write_bundle_report(
     let manifest_path = out_dir.join("custody_manifest.json");
     write_custody_manifest_json(&manifest, &manifest_path)?;
     Ok(manifest)
+}
+
+fn write_bytes_no_symlink_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ExportError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to write through symlink '{}'", path.display()),
+        )));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".fs2rust-report-{pid}-{nanos}-{attempt}.tmp"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                use std::io::Write;
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(ExportError::Io(e));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ExportError::Io(e)),
+        }
+    }
+    let Some(tmp) = tmp_path else {
+        return Err(ExportError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary report file",
+        )));
+    };
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to write through symlink '{}'", path.display()),
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::Io(e));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
