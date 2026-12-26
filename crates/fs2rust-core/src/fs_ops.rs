@@ -4,7 +4,7 @@ use crate::types::{FileAttributes, FileEntry, FileTimestamps};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -124,7 +124,52 @@ impl FileSystemOps for OsFileSystem {
     }
 
     fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-        std::fs::write(path, bytes).map_err(|e| FsError::from_io(path, e))
+        reject_if_symlink_or_reparse(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut tmp_path = None;
+        for attempt in 0u32..64 {
+            let candidate = parent.join(format!(".fs2rust-write-{pid}-{nanos}-{attempt}.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(FsError::from_io(path, e));
+                    }
+                    tmp_path = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(FsError::from_io(path, e)),
+            }
+        }
+        let Some(tmp) = tmp_path else {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary file for atomic write",
+            )));
+        };
+        if let Err(e) = reject_if_symlink_or_reparse(path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FsError::from_io(path, e));
+        }
+        Ok(())
     }
 
     fn compressed_size(&self, path: &Path) -> Result<u64, FsError> {
@@ -149,7 +194,9 @@ impl FileSystemOps for OsFileSystem {
         }
         #[cfg(not(windows))]
         {
-            let file = if path.is_dir() {
+            reject_if_symlink_or_reparse(path)?;
+            let meta = std::fs::symlink_metadata(path).map_err(|e| FsError::from_io(path, e))?;
+            let file = if meta.is_dir() {
                 File::open(path).map_err(|e| FsError::from_io(path, e))?
             } else {
                 std::fs::OpenOptions::new()
@@ -175,6 +222,7 @@ impl FileSystemOps for OsFileSystem {
         }
         #[cfg(not(windows))]
         {
+            reject_if_symlink_or_reparse(path)?;
             let meta = std::fs::symlink_metadata(path).map_err(|e| FsError::from_io(path, e))?;
             let mut perms = meta.permissions();
             perms.set_readonly(attrs.read_only);
@@ -183,8 +231,38 @@ impl FileSystemOps for OsFileSystem {
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        reject_if_symlink_or_reparse(path)?;
         std::fs::remove_file(path).map_err(|e| FsError::from_io(path, e))
     }
+}
+
+fn reject_if_symlink_or_reparse(path: &Path) -> Result<(), FsError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(FsError::from_io(path, e)),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(FsError::PolicyDenied(format!(
+                "refusing to mutate symlink or reparse point '{}'",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if meta.file_type().is_symlink() {
+            return Err(FsError::PolicyDenied(format!(
+                "refusing to mutate symlink '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validate and normalize an effective thread count from config.
@@ -205,9 +283,11 @@ mod os_win32 {
         FILETIME, GetLastError, HANDLE, NO_ERROR, SetLastError, WIN32_ERROR,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, GetCompressedFileSizeW, GetFileAttributesW,
-        INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING, SetFileAttributesW, SetFileTime,
+        GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING, SetFileAttributesW,
+        SetFileTime,
     };
     use windows::core::HSTRING;
 
@@ -259,12 +339,22 @@ mod os_win32 {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 None,
             )
         }
         .map_err(|e| map_windows_err(path, e))?;
         let handle = OwnedHandle(raw_handle);
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle.0` is a valid open handle and `info` is stack-allocated zeroed storage.
+        unsafe { GetFileInformationByHandle(handle.0, &mut info) }.map_err(|e| map_windows_err(path, e))?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(FsError::PolicyDenied(format!(
+                "refusing to modify timestamps on symlink or reparse point '{}'",
+                path.display()
+            )));
+        }
 
         let ct_ptr = ct.as_ref().map(|v| v as *const FILETIME);
         let at_ptr = at.as_ref().map(|v| v as *const FILETIME);
@@ -275,6 +365,7 @@ mod os_win32 {
     }
 
     pub(super) fn set_file_attributes(path: &Path, attrs: &FileAttributes) -> Result<(), FsError> {
+        super::reject_if_symlink_or_reparse(path)?;
         let hpath = HSTRING::from(path);
         // SAFETY: `hpath` is a valid null-terminated UTF-16 string.
         let current = unsafe { GetFileAttributesW(&hpath) };
@@ -282,6 +373,12 @@ mod os_win32 {
             // SAFETY: `GetLastError` reads the thread-local Win32 error code immediately after failure.
             let err: WIN32_ERROR = unsafe { GetLastError() };
             return Err(map_win32_code(path, err.0, "GetFileAttributesW failed"));
+        }
+        if (current & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(FsError::PolicyDenied(format!(
+                "refusing to modify attributes on symlink or reparse point '{}'",
+                path.display()
+            )));
         }
 
         let preserved = current & !FileAttributes::USER_MUTABLE_MASK;

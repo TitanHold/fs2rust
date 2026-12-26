@@ -1012,6 +1012,42 @@ fn join_win_path(base: &str, suffix: &str) -> String {
     }
 }
 
+fn is_allowlisted_env_var(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "SYSTEMROOT"
+            | "WINDIR"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432"
+            | "PROGRAMDATA"
+            | "SYSTEMDRIVE"
+            | "PUBLIC"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "COMMONPROGRAMFILES"
+            | "COMMONPROGRAMFILES(X86)"
+    )
+}
+
+fn is_unc_or_device_path(raw: &str) -> bool {
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    matches!(
+        Path::new(raw).components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                std::path::Prefix::UNC(..)
+                    | std::path::Prefix::VerbatimUNC(..)
+                    | std::path::Prefix::DeviceNS(..)
+                    | std::path::Prefix::Verbatim(..)
+            )
+    )
+}
+
 fn expand_env_vars(input: &str, overrides: Option<&BTreeMap<String, String>>) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -1027,7 +1063,9 @@ fn expand_env_vars(input: &str, overrides: Option<&BTreeMap<String, String>>) ->
                     i += end_rel + 2;
                     continue;
                 }
-                if let Ok(val) = std::env::var(&name) {
+                if is_allowlisted_env_var(&name)
+                    && let Ok(val) = std::env::var(&name)
+                {
                     out.push_str(&val);
                     i += end_rel + 2;
                     continue;
@@ -1176,9 +1214,10 @@ impl ShortcutsProvider {
             };
 
             let resolved = parsed.resolve_target(&path, env_map);
+            let is_network_unprobed = resolved.kind == "NetworkUNC" || is_unc_or_device_path(&resolved.target_path);
             let target_exists = if resolved.virtual_target {
                 true
-            } else if resolved.target_path.is_empty() {
+            } else if resolved.target_path.is_empty() || is_network_unprobed {
                 false
             } else {
                 self.backend.exists(Path::new(&resolved.target_path))
@@ -1214,7 +1253,13 @@ impl ShortcutsProvider {
             let detail = json!({
                 "link_flags": parsed.header.link_flags,
                 "target_kind": resolved.kind,
-                "target_status": if target_exists { "valid" } else { "broken" },
+                "target_status": if is_network_unprobed {
+                    "network_unprobed"
+                } else if target_exists {
+                    "valid"
+                } else {
+                    "broken"
+                },
                 "description": parsed.string_data.name,
                 "relative_path": parsed.string_data.relative_path,
                 "network_path": parsed.link_info.as_ref().and_then(|l| l.network_share_name.clone()),

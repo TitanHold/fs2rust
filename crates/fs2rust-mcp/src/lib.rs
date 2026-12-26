@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
 use fs2rust_core::{
@@ -41,56 +41,49 @@ pub struct SuiteWiring {
     pub rollback_store: Arc<RollbackStore>,
 }
 
-struct SyntheticSearchGuard {
-    _dir: Option<tempfile::TempDir>,
-    path: PathBuf,
+/// Create a private per-instance synthetic search fixture directory dropped when the returned guard drops.
+pub fn create_synthetic_search_dir() -> anyhow::Result<tempfile::TempDir> {
+    let tmp = tempfile::Builder::new().prefix("fs2rust-search-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    populate_synthetic_search_dir(tmp.path())?;
+    Ok(tmp)
 }
 
-static SYNTHETIC_SEARCH_ROOT: OnceLock<SyntheticSearchGuard> = OnceLock::new();
-
-fn populate_synthetic_search_dir(dir: &Path) {
-    let sub = dir.join("sub");
-    let _ = std::fs::create_dir_all(&sub);
-    let _ = std::fs::write(dir.join("alpha.txt"), b"fs2rust synthetic search alpha\n");
-    let _ = std::fs::write(sub.join("beta.txt"), b"fs2rust synthetic search beta\n");
-    let lnk = build_synthetic_lnk_bytes(r"C:\Tools\fs2rust-demo.exe", r"C:\Tools", "--help");
-    let _ = std::fs::write(dir.join("demo.lnk"), lnk);
+struct GuardedTableProvider {
+    inner: Arc<dyn TableProvider>,
+    _guard: Arc<tempfile::TempDir>,
 }
 
-fn create_private_synthetic_search_root() -> SyntheticSearchGuard {
-    match tempfile::Builder::new().prefix("fs2rust-search-").tempdir() {
-        Ok(tmp) => {
-            let path = tmp.path().to_path_buf();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
-            populate_synthetic_search_dir(&path);
-            SyntheticSearchGuard { _dir: Some(tmp), path }
-        }
-        Err(_) => {
-            let fallback = std::env::temp_dir().join(format!("fs2rust-search-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&fallback);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
-            }
-            populate_synthetic_search_dir(&fallback);
-            SyntheticSearchGuard {
-                _dir: None,
-                path: fallback,
-            }
-        }
+impl TableProvider for GuardedTableProvider {
+    fn tool_id(&self) -> &'static str {
+        self.inner.tool_id()
+    }
+
+    fn description(&self) -> &'static str {
+        self.inner.description()
+    }
+
+    fn schema(&self) -> TableSchema {
+        self.inner.schema()
+    }
+
+    fn query(&self, req: &guap_table::TableQuery) -> Result<TableData, guap_table::TableError> {
+        self.inner.query(req)
     }
 }
 
-pub fn synthetic_search_root() -> PathBuf {
-    SYNTHETIC_SEARCH_ROOT
-        .get_or_init(create_private_synthetic_search_root)
-        .path
-        .clone()
+fn populate_synthetic_search_dir(dir: &Path) -> anyhow::Result<()> {
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(dir.join("alpha.txt"), b"fs2rust synthetic search alpha\n")?;
+    std::fs::write(sub.join("beta.txt"), b"fs2rust synthetic search beta\n")?;
+    let lnk = build_synthetic_lnk_bytes(r"C:\Tools\fs2rust-demo.exe", r"C:\Tools", "--help");
+    std::fs::write(dir.join("demo.lnk"), lnk)?;
+    Ok(())
 }
 
 fn utc_timestamp(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> chrono::DateTime<Utc> {
@@ -686,13 +679,16 @@ pub fn build_suite_wiring_with_rollback_store(
         ..FoldersReportConfig::default()
     };
     let shortcuts_cfg = ShortcutsConfig {
-        scan_roots: roots,
+        scan_roots: roots.clone(),
         ..ShortcutsConfig::default()
     };
     let hash_cfg = HashFilesConfig::default();
 
     let ntfs_cfg = NtfsToolsConfig::default();
-    let policy = ntfs_cfg.action_policy.clone();
+    let mut policy = ntfs_cfg.action_policy.clone();
+    if !roots.is_empty() {
+        policy.allowed_roots = roots;
+    }
 
     let mut providers: Vec<Arc<dyn TableProvider>> = vec![
         // fs2rust-search (6)
@@ -755,10 +751,26 @@ pub fn build_suite_wiring_with_rollback_store(
 
     let actions: Vec<Arc<dyn ActionCommand>> = vec![
         // fs2rust-search (4)
-        Arc::new(BulkFileTimeAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
-        Arc::new(FolderTimeUpdateAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
-        Arc::new(ShortcutsFixAction::new(Arc::clone(&os_fs)).with_rollback_store(Arc::clone(&rollback_store))),
-        Arc::new(ShortcutsDeleteAction::new(os_fs).with_rollback_store(Arc::clone(&rollback_store))),
+        Arc::new(
+            BulkFileTimeAction::new(Arc::clone(&os_fs))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            FolderTimeUpdateAction::new(Arc::clone(&os_fs))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            ShortcutsFixAction::new(Arc::clone(&os_fs))
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
+        Arc::new(
+            ShortcutsDeleteAction::new(os_fs)
+                .with_policy(policy.clone())
+                .with_rollback_store(Arc::clone(&rollback_store)),
+        ),
         // fs2rust-ntfs (4)
         Arc::new(
             DriveLetterAssignAction::new(Arc::clone(&ntfs_backend))
@@ -801,7 +813,8 @@ pub fn build_synthetic_suite_wiring_with_mocks() -> (SuiteWiring, Arc<MockFileSy
 pub fn build_synthetic_suite_wiring_with_mocks_and_store(
     rollback_store: Arc<RollbackStore>,
 ) -> (SuiteWiring, Arc<MockFileSystem>, Arc<MockNtfsBackend>) {
-    let disk_root = synthetic_search_root();
+    let disk_root_guard = Arc::new(create_synthetic_search_dir().expect("create private synthetic search tempdir"));
+    let disk_root = disk_root_guard.path().to_path_buf();
     let mock_fs = Arc::new(MockFileSystem::new());
     let ts_old = FileTimestamps {
         created: Some(utc_timestamp(2026, 1, 1, 0, 0, 0)),
@@ -936,7 +949,10 @@ pub fn build_synthetic_suite_wiring_with_mocks_and_store(
 
     let mut providers: Vec<Arc<dyn TableProvider>> = vec![
         // fs2rust-search (6)
-        Arc::new(SearchFilesProvider::new(search_cfg)),
+        Arc::new(GuardedTableProvider {
+            inner: Arc::new(SearchFilesProvider::new(search_cfg)),
+            _guard: Arc::clone(&disk_root_guard),
+        }),
         Arc::new(BulkFileTimePreviewProvider::new(bulk_spec, Arc::clone(&fs_backend))),
         Arc::new(FolderTimeUpdatePreviewProvider::new(
             folder_time_cfg,
@@ -944,7 +960,10 @@ pub fn build_synthetic_suite_wiring_with_mocks_and_store(
         )),
         Arc::new(FoldersReportProvider::new(folders_report_cfg, Arc::clone(&fs_backend))),
         Arc::new(ShortcutsProvider::with_backend(shortcuts_cfg, Arc::clone(&fs_backend))),
-        Arc::new(HashFilesProvider::new(hash_cfg)),
+        Arc::new(GuardedTableProvider {
+            inner: Arc::new(HashFilesProvider::new(hash_cfg)),
+            _guard: disk_root_guard,
+        }),
         // fs2rust-ntfs (11)
         Arc::new(DriveLetterProvider::new(
             ntfs_cfg.drive_letter,
@@ -1034,7 +1053,9 @@ pub fn build_synthetic_suite_wiring_with_mocks_and_store(
 }
 
 pub fn registry_from_wiring(policy: PolicyMode, wiring: SuiteWiring) -> McpServerRegistry {
-    let mut reg = McpServerRegistry::new(policy).with_server_info("fs2rust", env!("CARGO_PKG_VERSION"));
+    let mut reg = McpServerRegistry::new(policy)
+        .with_server_info("fs2rust", env!("CARGO_PKG_VERSION"))
+        .with_rollback_store(wiring.rollback_store);
     for provider in wiring.providers {
         reg.register_table(provider);
     }
@@ -1345,7 +1366,8 @@ mod tests {
 
     #[test]
     fn synthetic_search_root_uses_private_per_instance_tempdir() {
-        let root = synthetic_search_root();
+        let dir = create_synthetic_search_dir().unwrap();
+        let root = dir.path().to_path_buf();
         assert!(root.is_dir());
         assert_ne!(
             root.file_name().and_then(|n| n.to_str()),
@@ -1357,6 +1379,11 @@ mod tests {
             let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "expected 0700 private tempdir, got {mode:o}");
         }
+        drop(dir);
+        assert!(
+            !root.exists(),
+            "expected synthetic search tempdir to be cleaned up on drop"
+        );
     }
 
     #[test]
