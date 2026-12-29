@@ -12,7 +12,70 @@ pub mod query;
 
 use guap_mcp::McpServerRegistry;
 use guap_table::TableProvider;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+
+/// Maximum single input file size loaded into memory by `fs2rust-data` file readers (128 MiB).
+pub const MAX_DATA_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Read a regular file into memory up to `max_bytes`, rejecting symlinks/reparse points,
+/// non-regular files, and oversized or concurrently growing inputs.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, DataError> {
+    let sym_meta = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if sym_meta.file_type().is_symlink() || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DataError::InvalidInput(format!(
+                "refusing to read symlink or reparse point '{}'",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if sym_meta.file_type().is_symlink() {
+            return Err(DataError::InvalidInput(format!(
+                "refusing to read symlink '{}'",
+                path.display()
+            )));
+        }
+    }
+    if !sym_meta.is_file() {
+        return Err(DataError::InvalidInput(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(DataError::InvalidInput(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        )));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(DataError::InvalidInput(format!(
+            "file '{}' exceeds maximum allowed size ({} bytes > {} bytes)",
+            path.display(),
+            opened_meta.len(),
+            max_bytes
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(DataError::InvalidInput(format!(
+            "file '{}' grew beyond maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
 
 pub use addr::{AddrViewProvider, ContactFormat, ContactRecord};
 pub use codegen::{
@@ -70,5 +133,24 @@ pub fn provider_descriptors() -> Vec<(&'static str, &'static str)> {
 pub fn register_data_tools(registry: &mut McpServerRegistry, providers: Vec<Arc<dyn TableProvider>>) {
     for provider in providers {
         registry.register_table(provider);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_regular_file_bounded_accepts_small_and_rejects_oversized_or_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("ok.csv");
+        std::fs::write(&ok_file, b"a,b\n1,2\n").unwrap();
+        assert_eq!(read_regular_file_bounded(&ok_file, 16).unwrap(), b"a,b\n1,2\n");
+
+        let err_big = read_regular_file_bounded(&ok_file, 4).unwrap_err();
+        assert!(matches!(err_big, DataError::InvalidInput(_)));
+
+        let err_dir = read_regular_file_bounded(dir.path(), 1024).unwrap_err();
+        assert!(matches!(err_dir, DataError::InvalidInput(_)));
     }
 }

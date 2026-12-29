@@ -123,7 +123,7 @@ pub fn evaluate_query(
             query.execute(&td)?
         }
         TabularQuerySource::JsonlFile(path) => {
-            let bytes = std::fs::read(&path)?;
+            let bytes = crate::read_regular_file_bounded(&path, crate::MAX_DATA_FILE_BYTES)?;
             let td = load_jsonl_table(&bytes, &path.to_string_lossy())?;
             query.execute(&td)?
         }
@@ -132,7 +132,7 @@ pub fn evaluate_query(
             query.execute(&td)?
         }
         TabularQuerySource::AutoFile(path) => {
-            let bytes = std::fs::read(&path)?;
+            let bytes = crate::read_regular_file_bounded(&path, crate::MAX_DATA_FILE_BYTES)?;
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())

@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a bug in fs2rust (CLI, Win32/Iced GUI, or MCP server)
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **fs2rust** (Alpha). Please do **not** report security vulnerabilities here — see [`SECURITY.md`](https://github.com/TitanHold/fs2rust/blob/main/SECURITY.md).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - fs2rust (CLI)
+        - fs2rust-win32 (Win32 GUI)
+        - fs2rust-iced (Iced 0.14 GUI)
+        - fs2rust-mcp (MCP server)
+        - fs2rust-search / fs2rust-ntfs / fs2rust-data / fs2rust-report
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x86_64)
+        - Windows 10 (x86_64)
+        - Linux (x86_64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Release Tag
+      placeholder: "e.g. 2026.12.20-a307"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant Output / Error Messages
+      render: text

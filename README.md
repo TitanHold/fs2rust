@@ -27,7 +27,7 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 **`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`fs2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
-2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback).
+2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`tiny-skia` pure-Rust software renderer).
 3. **`fs2rust`** — Unified `clap 4.6` CLI (`search`, `ntfs`, `data`, `mcp`, `gui`, `action`, `list`, `export`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, `--dry-run`, and Merkle custody exports.
 4. **`fs2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **32 tools** (**24** read-only `TableProvider`s + **8** mutating `ActionCommand`s), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, wiring **7** compensating `guap/rollback` handlers (`alternate_stream_delete` is irreversible), and performing reverse-order mid-flight rollback across batch mutations.
 
@@ -55,7 +55,7 @@ fs2rust/
 ├── metadata.json               # Machine-readable 32-tool manifest
 ├── packaging/                  # WinGet & Homebrew manifests
 └── crates/
-    ├── fs2rust-core/           # `#![forbid(unsafe_code)]` FileSystemOps trait (OS/Mock), PolicyContext, wildcards, FILETIME
+    ├── fs2rust-core/           # `#![deny(unsafe_code)]` FileSystemOps trait (OS/Mock), PolicyContext, wildcards, FILETIME (bounded `os_win32` FFI)
     ├── fs2rust-search/         # `#![forbid(unsafe_code)]` 6 search, bulk time, folder report, [MS-SHLLINK], & hash tools + 4 actions
     ├── fs2rust-ntfs/           # 11 NTFS drives, disk counters, ETW file/error watch, SMART, ADS, links, props & USN tools + 4 actions
     ├── fs2rust-data/           # `#![forbid(unsafe_code)]` 7 CSV, table diff, query, EXIF, codegen, HTML2Text & contact tools

@@ -143,7 +143,7 @@
         "linux"
       ],
       "requires_elevation_live": false,
-      "unavailable_reason_offline": "Requires real-time OS filesystem notification APIs (ETW/ReadDirectoryChangesW/inotify/fsevents)."
+      "unavailable_reason_offline": "Requires real-time OS filesystem notification APIs (ETW/ReadDirectoryChangesW/inotify)."
     },
     {
       "id": "folder_changes_view",

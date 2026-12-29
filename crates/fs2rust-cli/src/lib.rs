@@ -534,6 +534,79 @@ fn emit_provider_output(cli: &Cli, provider: &dyn TableProvider) -> Result<()> {
     Ok(())
 }
 
+fn reject_export_symlink(path: &std::path::Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "refusing to write action export through symlink or reparse point '{}'",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to write action export through symlink '{}'", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes_no_symlink_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    reject_export_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".fs2rust-action-{pid}-{nanos}-{attempt}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e.into());
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some(tmp) = tmp_path else {
+        bail!("failed to allocate unique temporary file for action export");
+    };
+    if let Err(e) = reject_export_symlink(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn emit_action_result(cli: &Cli, val: &Value) -> Result<()> {
     let text = serde_json::to_string_pretty(val)?;
     if let Some(ref export_path) = cli.export {
@@ -542,7 +615,7 @@ fn emit_action_result(cli: &Cli, val: &Value) -> Result<()> {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(export_path, text.as_bytes())?;
+        write_bytes_no_symlink_atomic(export_path, text.as_bytes())?;
     } else {
         println!("{text}");
     }
@@ -1038,12 +1111,14 @@ fn run_data(cli: &Cli, sub: &DataSub) -> Result<()> {
                 return emit_provider_output(cli, p.as_ref());
             }
             let input = if let Some(ref jp) = args.json {
+                let bytes = fs2rust_data::read_regular_file_bounded(jp, fs2rust_data::MAX_DATA_FILE_BYTES)?;
                 CodegenInput::Json {
-                    json_text: std::fs::read_to_string(jp)?,
+                    json_text: String::from_utf8(bytes)
+                        .with_context(|| format!("JSON input '{}' is not valid UTF-8", jp.display()))?,
                 }
             } else if let Some(ref cp) = args.csv {
                 CodegenInput::Csv {
-                    bytes: std::fs::read(cp)?,
+                    bytes: fs2rust_data::read_regular_file_bounded(cp, fs2rust_data::MAX_DATA_FILE_BYTES)?,
                     options: CsvViewOptions::default(),
                 }
             } else {

@@ -848,7 +848,7 @@ impl ExifDataViewProvider {
             docs.push(parse_exif(label, bytes)?);
         }
         for path in &self.paths {
-            let bytes = std::fs::read(path)?;
+            let bytes = crate::read_regular_file_bounded(path, crate::MAX_DATA_FILE_BYTES)?;
             docs.push(parse_exif(&path.to_string_lossy(), &bytes)?);
         }
         Ok(docs)
@@ -925,6 +925,6 @@ impl TableProvider for ExifDataViewProvider {
 
 /// Convenience helper for reading EXIF directly from a file path.
 pub fn parse_exif_file(path: &Path) -> Result<ExifDocument, DataError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::read_regular_file_bounded(path, crate::MAX_DATA_FILE_BYTES)?;
     parse_exif(&path.to_string_lossy(), &bytes)
 }

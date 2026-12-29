@@ -52,7 +52,7 @@ pub struct CsvTableProvider {
 impl CsvTableProvider {
     /// Load and parse a CSV/TSV file from disk.
     pub fn from_path(path: &Path, opts: CsvViewOptions) -> Result<Self, DataError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = crate::read_regular_file_bounded(path, crate::MAX_DATA_FILE_BYTES)?;
         let label = path.to_string_lossy().into_owned();
         Self::from_bytes(&label, &bytes, opts)
     }

@@ -58,7 +58,7 @@ impl AddrViewProvider {
     }
 
     pub fn from_path(path: &Path) -> Result<Self, DataError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = crate::read_regular_file_bounded(path, crate::MAX_DATA_FILE_BYTES)?;
         let label = path.to_string_lossy().into_owned();
         let ext = path
             .extension()

@@ -103,7 +103,36 @@ impl FileSystemOps for OsFileSystem {
     }
 
     fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, FsError> {
-        std::fs::read(path).map_err(|e| FsError::from_io(path, e))
+        const MAX_OS_READ_BYTES: u64 = 128 * 1024 * 1024;
+        reject_if_symlink_or_reparse(path)?;
+        let file = File::open(path).map_err(|e| FsError::from_io(path, e))?;
+        let meta = file.metadata().map_err(|e| FsError::from_io(path, e))?;
+        if !meta.is_file() {
+            return Err(FsError::InvalidPath(format!(
+                "refusing to read non-regular file '{}'",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_OS_READ_BYTES {
+            return Err(FsError::InvalidArgument(format!(
+                "file '{}' exceeds maximum read limit ({} bytes > {} bytes)",
+                path.display(),
+                meta.len(),
+                MAX_OS_READ_BYTES
+            )));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_OS_READ_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| FsError::from_io(path, e))?;
+        if buf.len() as u64 > MAX_OS_READ_BYTES {
+            return Err(FsError::InvalidArgument(format!(
+                "file '{}' grew beyond maximum read limit ({} bytes)",
+                path.display(),
+                MAX_OS_READ_BYTES
+            )));
+        }
+        Ok(buf)
     }
 
     fn read_range(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {

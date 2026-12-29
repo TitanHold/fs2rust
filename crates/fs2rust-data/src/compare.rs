@@ -169,7 +169,7 @@ pub(crate) fn load_table_input(input: TableInput, label: &str) -> Result<TableDa
         )?
         .into_table_data()),
         TableInput::Jsonl { path } => {
-            let bytes = std::fs::read(&path)?;
+            let bytes = crate::read_regular_file_bounded(&path, crate::MAX_DATA_FILE_BYTES)?;
             load_jsonl_table(&bytes, &path.to_string_lossy())
         }
         TableInput::TableData(td) => Ok(td),
