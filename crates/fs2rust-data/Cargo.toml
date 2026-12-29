@@ -11,7 +11,6 @@ publish = false
 description = "Structured data, CSV/TSV/JSONL diff & query, pure-Rust EXIF/TIFF, codegen, HTML-to-text, and contact book tools for fs2rust"
 
 [dependencies]
-fs2rust-core.workspace = true
 guap-table.workspace = true
 guap-export.workspace = true
 guap-mcp.workspace = true

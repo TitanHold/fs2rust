@@ -1184,7 +1184,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",
- "fs2rust-core",
  "guap-export",
  "guap-mcp",
  "guap-table",
@@ -1251,8 +1250,6 @@ dependencies = [
 name = "fs2rust-report"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "fs2rust-core",
  "guap-export",
  "guap-table",
  "serde",

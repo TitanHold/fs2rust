@@ -11,10 +11,8 @@ publish = false
 description = "7-format table reporting and SHA-256/512 Merkle chain-of-custody generator for fs2rust"
 
 [dependencies]
-fs2rust-core.workspace = true
 guap-table.workspace = true
 guap-export.workspace = true
-anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

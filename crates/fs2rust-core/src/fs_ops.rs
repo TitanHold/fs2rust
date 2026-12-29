@@ -136,19 +136,34 @@ impl FileSystemOps for OsFileSystem {
     }
 
     fn read_range(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        const MAX_OS_READ_RANGE_BYTES: usize = 128 * 1024 * 1024;
+        if len > MAX_OS_READ_RANGE_BYTES {
+            return Err(FsError::InvalidArgument(format!(
+                "read_range length {len} exceeds maximum read limit ({MAX_OS_READ_RANGE_BYTES} bytes)"
+            )));
+        }
+        reject_if_symlink_or_reparse(path)?;
+        let sym_meta = std::fs::symlink_metadata(path).map_err(|e| FsError::from_io(path, e))?;
+        if !sym_meta.is_file() {
+            return Err(FsError::InvalidPath(format!(
+                "refusing to read non-regular file '{}'",
+                path.display()
+            )));
+        }
         let mut file = File::open(path).map_err(|e| FsError::from_io(path, e))?;
+        let meta = file.metadata().map_err(|e| FsError::from_io(path, e))?;
+        if !meta.is_file() {
+            return Err(FsError::InvalidPath(format!(
+                "refusing to read non-regular file '{}'",
+                path.display()
+            )));
+        }
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| FsError::from_io(path, e))?;
-        let mut buf = vec![0u8; len];
-        let mut total = 0usize;
-        while total < len {
-            let n = file.read(&mut buf[total..]).map_err(|e| FsError::from_io(path, e))?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        buf.truncate(total);
+        let mut buf = Vec::new();
+        file.take(len as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| FsError::from_io(path, e))?;
         Ok(buf)
     }
 
@@ -816,6 +831,17 @@ mod tests {
         assert_eq!(entry.size, 18);
         assert!(fs.compressed_size(&file).unwrap() > 0);
         assert_eq!(fs.read_range(&file, 6, 5).unwrap(), b"win32");
+        assert!(matches!(
+            fs.read_range(&file, 0, usize::MAX),
+            Err(FsError::InvalidArgument(_))
+        ));
+        assert!(matches!(fs.read_range(&subdir, 0, 16), Err(FsError::InvalidPath(_))));
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link_probe.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(matches!(fs.read_range(&link, 0, 5), Err(FsError::PolicyDenied(_))));
+        }
 
         let target_dt = Utc.with_ymd_and_hms(2023, 7, 14, 9, 30, 0).unwrap();
         let target_ts = FileTimestamps {
