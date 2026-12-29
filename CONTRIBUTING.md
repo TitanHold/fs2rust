@@ -24,4 +24,5 @@ cargo fmt --check
 cargo check --workspace --all-targets --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --offline
+cargo deny --locked check advisories bans licenses sources
 ```

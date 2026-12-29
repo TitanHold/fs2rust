@@ -19,11 +19,7 @@ rust-version = "1.92"
 license = "Apache-2.0"
 repository = "https://github.com/TitanHold/fs2rust"
 homepage = "https://guap.ca/fs2rust/"
-documentation = "https://guap.ca/fs2rust/"
 authors = ["GUAP Contributors"]
-description = "Pure-Rust filesystem search, NTFS/disk telemetry, and structured data utility suite (GUAP ecosystem)"
-keywords = ["filesystem", "search", "ntfs", "exif", "windows"]
-categories = ["command-line-utilities", "filesystem", "development-tools"]
 
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
@@ -59,11 +55,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dirs = "7.0"
 clap = { version = "4.6", features = ["derive"] }
-tokio = "1.54"
-winsafe = { version = "0.0.29", features = ["gui", "shell"] }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "linux-theme-detection", "x11", "wayland"] }
-rfd = "0.18"
-arboard = "3.7"
 ctrlc = "3.5"
 
 [workspace.lints.clippy]
