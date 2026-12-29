@@ -20,7 +20,7 @@ The workspace consists of 9 modular crates under `crates/`:
 
 ## Verification Commands
 ```powershell
-cargo fmt --all -- --check
+cargo fmt --check
 cargo check --workspace --all-targets --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --offline

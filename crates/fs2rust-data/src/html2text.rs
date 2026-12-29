@@ -1294,7 +1294,7 @@ impl HtmlAsTextProvider {
     pub fn from_paths(paths: &[PathBuf], opts: &HtmlAsTextOptions) -> Result<Self, DataError> {
         let mut items = Vec::with_capacity(paths.len());
         for p in paths {
-            let bytes = std::fs::read(p)?;
+            let bytes = crate::read_regular_file_bounded(p, crate::MAX_DATA_FILE_BYTES)?;
             items.push((p.to_string_lossy().into_owned(), html_to_text(&bytes, opts)));
         }
         Ok(Self { items })

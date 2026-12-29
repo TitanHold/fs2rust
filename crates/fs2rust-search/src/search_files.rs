@@ -554,7 +554,17 @@ fn search_file_content(path: &Path, size: u64, compiled: &CompiledContent) -> Re
                     path.display()
                 )));
             }
-            let bytes = std::fs::read(path).map_err(|e| FsError::from_io(path, e))?;
+            let file = File::open(path).map_err(|e| FsError::from_io(path, e))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_REGEX_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| FsError::from_io(path, e))?;
+            if bytes.len() as u64 > MAX_REGEX_BYTES {
+                return Err(FsError::InvalidArgument(format!(
+                    "file exceeds {MAX_REGEX_BYTES} byte regex scan limit: {}",
+                    path.display()
+                )));
+            }
             if let Some(m) = re.find(&bytes) {
                 let end = (m.start() + SNIPPET_CAP).min(bytes.len());
                 Ok(Some((m.start() as u64, bytes[m.start()..end].to_vec())))
