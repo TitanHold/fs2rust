@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
+
 use chrono::{TimeZone, Utc};
-use fs2rust_core::{
-    FileAttributes, FileEntry, FileSystemOps, FileTimestamps, FsError, MockFileSystem, OsFileSystem, PolicyContext,
-};
+use fs2rust_core::{FileAttributes, FileEntry, FileSystemOps, FileTimestamps, FsError, MockFileSystem, PolicyContext};
+use fs2rust_os::OsFileSystem;
 use fs2rust_search::bulk_file_time::{
     BulkChangeSpec, BulkFileTimeAction, BulkFileTimePreviewProvider, TimestampChange,
 };
@@ -430,7 +431,7 @@ fn build_synthetic_ansi_lnk(local_path: &str, name: &str, args: &str) -> Vec<u8>
     // Minimal ANSI LinkInfo (header_size = 0x1C)
     let vol_off = 0x1Cu32;
     let local_off = vol_off + 17;
-    let suffix_off = local_off + local_path.len() as u32 + 1;
+    let suffix_off = local_off + u32::try_from(local_path.len()).unwrap() + 1;
     let total_size = suffix_off + 1;
     out.extend_from_slice(&total_size.to_le_bytes());
     out.extend_from_slice(&0x1Cu32.to_le_bytes());
@@ -451,9 +452,9 @@ fn build_synthetic_ansi_lnk(local_path: &str, name: &str, args: &str) -> Vec<u8>
     out.push(0);
 
     // ANSI StringData (name, args)
-    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
     out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(args.len()).unwrap().to_le_bytes());
     out.extend_from_slice(args.as_bytes());
 
     // Terminal ExtraData block
@@ -883,8 +884,8 @@ fn shortcuts_view_mock_backend_fix_delete_unknown_and_net_unicode() {
         .collect();
     let net_hdr_size = 28u32; // includes NetNameOffsetUnicode + DeviceNameOffsetUnicode (> 0x14)
     let net_name_off = net_hdr_size;
-    let net_name_u_off = net_name_off + share_ansi.len() as u32;
-    let net_total_size = net_name_u_off + share_uni.len() as u32;
+    let net_name_u_off = net_name_off + u32::try_from(share_ansi.len()).unwrap();
+    let net_total_size = net_name_u_off + u32::try_from(share_uni.len()).unwrap();
 
     let info_hdr_size = 0x1Cu32;
     let net_off = info_hdr_size;

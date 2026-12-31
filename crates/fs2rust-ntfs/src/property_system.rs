@@ -207,7 +207,7 @@ pub fn parse_serialized_property_storage(bytes: &[u8]) -> Result<Vec<SerializedP
         }
 
         blocks.push(SerializedPropertyStorageBlock {
-            storage_size: storage_size as u32,
+            storage_size: u32::try_from(storage_size).unwrap_or(u32::MAX),
             fmtid,
             entries,
         });

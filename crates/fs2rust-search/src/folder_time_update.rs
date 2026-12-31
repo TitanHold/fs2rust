@@ -403,7 +403,10 @@ impl ActionCommand for FolderTimeUpdateAction {
             update_modified: args.get("update_modified").and_then(Value::as_bool).unwrap_or(true),
             update_created: args.get("update_created").and_then(Value::as_bool).unwrap_or(false),
             update_accessed: args.get("update_accessed").and_then(Value::as_bool).unwrap_or(false),
-            max_depth: args.get("max_depth").and_then(Value::as_u64).map(|v| v as usize),
+            max_depth: args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok()),
             follow_symlinks: args.get("follow_symlinks").and_then(Value::as_bool).unwrap_or(false),
             update_empty_dirs: args.get("update_empty_dirs").and_then(Value::as_bool).unwrap_or(false),
             exclude_dirs,

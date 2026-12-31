@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
-use fs2rust_core::{
-    FileSystemOps, FsError, OsFileSystem, PolicyContext, datetime_to_windows_filetime, windows_filetime_to_datetime,
-};
+use fs2rust_core::{FileSystemOps, FsError, PolicyContext, datetime_to_windows_filetime, windows_filetime_to_datetime};
+use fs2rust_os::OsFileSystem;
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
@@ -688,7 +687,7 @@ fn read_string_data(bytes: &[u8], cursor: &mut usize, is_unicode: bool) -> Resul
 
 fn write_string_data_unicode(out: &mut Vec<u8>, s: &str) {
     let units: Vec<u16> = s.encode_utf16().collect();
-    let count = units.len().min(u16::MAX as usize) as u16;
+    let count = u16::try_from(units.len().min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
     out.extend_from_slice(&count.to_le_bytes());
     for u in units.into_iter().take(count as usize) {
         out.extend_from_slice(&u.to_le_bytes());
@@ -817,10 +816,10 @@ fn serialize_link_info(info: &LinkInfo) -> Vec<u8> {
     let mut net_off = 0u32;
 
     if (info.flags & 0x01) != 0 {
-        vol_off = header_size + body.len() as u32;
+        vol_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
         let label = info.volume_label.as_deref().unwrap_or("");
         let label_bytes = label.as_bytes();
-        let vol_size = 16u32 + label_bytes.len() as u32 + 1;
+        let vol_size = 16u32 + u32::try_from(label_bytes.len()).unwrap_or(u32::MAX) + 1;
         body.extend_from_slice(&vol_size.to_le_bytes());
         body.extend_from_slice(&info.drive_type.unwrap_or(3).to_le_bytes());
         body.extend_from_slice(&info.drive_serial.unwrap_or(0).to_le_bytes());
@@ -829,11 +828,11 @@ fn serialize_link_info(info: &LinkInfo) -> Vec<u8> {
         body.push(0);
 
         let local = info.local_base_path.as_deref().unwrap_or("");
-        local_ansi_off = header_size + body.len() as u32;
+        local_ansi_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
         body.extend_from_slice(local.as_bytes());
         body.push(0);
 
-        local_uni_off = header_size + body.len() as u32;
+        local_uni_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
         for u in local.encode_utf16() {
             body.extend_from_slice(&u.to_le_bytes());
         }
@@ -841,9 +840,9 @@ fn serialize_link_info(info: &LinkInfo) -> Vec<u8> {
     }
 
     if (info.flags & 0x02) != 0 {
-        net_off = header_size + body.len() as u32;
+        net_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
         let net = info.network_share_name.as_deref().unwrap_or("");
-        let net_size = 20u32 + net.len() as u32 + 1;
+        let net_size = 20u32 + u32::try_from(net.len()).unwrap_or(u32::MAX) + 1;
         body.extend_from_slice(&net_size.to_le_bytes());
         body.extend_from_slice(&0x0000_0002u32.to_le_bytes());
         body.extend_from_slice(&20u32.to_le_bytes());
@@ -854,17 +853,17 @@ fn serialize_link_info(info: &LinkInfo) -> Vec<u8> {
     }
 
     let suffix = info.common_path_suffix.as_deref().unwrap_or("");
-    let suffix_ansi_off = header_size + body.len() as u32;
+    let suffix_ansi_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
     body.extend_from_slice(suffix.as_bytes());
     body.push(0);
 
-    let suffix_uni_off = header_size + body.len() as u32;
+    let suffix_uni_off = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
     for u in suffix.encode_utf16() {
         body.extend_from_slice(&u.to_le_bytes());
     }
     body.extend_from_slice(&0u16.to_le_bytes());
 
-    let total_size = header_size + body.len() as u32;
+    let total_size = header_size + u32::try_from(body.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(total_size as usize);
     out.extend_from_slice(&total_size.to_le_bytes());
     out.extend_from_slice(&header_size.to_le_bytes());
@@ -992,7 +991,7 @@ fn serialize_extra_block(out: &mut Vec<u8>, block: &ExtraDataBlock) {
             out.extend_from_slice(&offset.to_le_bytes());
         }
         ExtraDataBlock::Unknown { signature, payload } => {
-            let block_size = (8 + payload.len()) as u32;
+            let block_size = u32::try_from(8 + payload.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&block_size.to_le_bytes());
             out.extend_from_slice(&signature.to_le_bytes());
             out.extend_from_slice(payload);

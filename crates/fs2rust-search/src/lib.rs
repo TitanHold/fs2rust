@@ -7,7 +7,8 @@ pub mod hash_files;
 pub mod search_files;
 pub mod shortcuts;
 
-use fs2rust_core::{FileSystemOps, OsFileSystem};
+use fs2rust_core::FileSystemOps;
+use fs2rust_os::OsFileSystem;
 use guap_mcp::McpServerRegistry;
 use std::sync::Arc;
 

@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// 8-byte aligned byte buffer backed by `Vec<u64>` for Win32 FFI variable-length structures.
 ///
@@ -61,24 +62,43 @@ impl AlignedBuf {
         self.words.as_mut_ptr().cast::<u8>()
     }
 
-    /// Returns a shared byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a shared byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes(&self) -> &[u8] {
         if self.byte_len == 0 {
             return &[];
         }
-        // SAFETY: `words` owns at least `byte_len` initialized bytes (`words.len() * 8 >= byte_len`).
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.byte_len) }
+        &self.words.as_slice().as_bytes()[..self.byte_len]
     }
 
-    /// Returns a mutable byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a mutable byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         if self.byte_len == 0 {
             return &mut [];
         }
-        // SAFETY: `words` uniquely owns at least `byte_len` initialized bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.byte_len) }
+        &mut self.words.as_mut_slice().as_mut_bytes()[..self.byte_len]
+    }
+
+    /// Interprets bytes starting at `byte_offset` as a checked `&T` using `zerocopy` (zero `unsafe`).
+    pub fn read_pod<T: FromBytes + Immutable + KnownLayout>(&self, byte_offset: usize) -> Option<&T> {
+        let tail = self.as_bytes().get(byte_offset..)?;
+        T::ref_from_prefix(tail).ok().map(|(val, _)| val)
+    }
+
+    /// Interprets bytes starting at `byte_offset` as a checked `&[T]` of `count` elements using `zerocopy` (zero `unsafe`).
+    pub fn read_pod_slice<T: FromBytes + Immutable>(&self, byte_offset: usize, count: usize) -> Option<&[T]> {
+        let tail = self.as_bytes().get(byte_offset..)?;
+        if count == 0 {
+            return Some(&[]);
+        }
+        let byte_size = count.checked_mul(size_of::<T>())?;
+        let slice_bytes = tail.get(..byte_size)?;
+        <[T]>::ref_from_bytes_with_elems(slice_bytes, count).ok()
+    }
+
+    /// Interprets bytes starting at `byte_offset` as a checked `&mut T` using `zerocopy` (zero `unsafe`).
+    pub fn write_pod<T: FromBytes + IntoBytes + KnownLayout>(&mut self, byte_offset: usize) -> Option<&mut T> {
+        let tail = self.as_bytes_mut().get_mut(byte_offset..)?;
+        T::mut_from_prefix(tail).ok().map(|(val, _)| val)
     }
 
     /// Interprets the start of the buffer as `&T` after checking alignment and length.
@@ -281,14 +301,12 @@ impl AlignedU16Buf {
         &mut self.units
     }
 
-    /// Returns a shared byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a shared byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes(&self) -> &[u8] {
         if self.byte_len == 0 {
             return &[];
         }
-        // SAFETY: `units` owns at least `byte_len` initialized bytes.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.byte_len) }
+        &self.units.as_slice().as_bytes()[..self.byte_len]
     }
 
     /// Interprets the start of the buffer as `&T` (only for `align_of::<T>() <= 2`).
@@ -361,7 +379,7 @@ mod tests {
     use super::*;
 
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
     struct MockHeader {
         tag: u32,
         count: u32,
@@ -406,6 +424,21 @@ mod tests {
         buf.resize_zeroed(16);
         assert_eq!(buf.byte_len(), 16);
         assert!(buf.as_bytes().iter().all(|&b| b == 0));
+
+        // Zero-unsafe zerocopy POD read/write verification
+        let mut zbuf = AlignedBuf::zeroed(size_of::<MockHeader>() * 2);
+        {
+            let h = zbuf.write_pod::<MockHeader>(0).unwrap();
+            h.tag = 0xDEAD_BEEF;
+            h.count = 7;
+            h.flags = 0x0102_0304_0506_0708;
+        }
+        let h_pod = zbuf.read_pod::<MockHeader>(0).unwrap();
+        assert_eq!(h_pod.tag, 0xDEAD_BEEF);
+        assert_eq!(h_pod.count, 7);
+        assert_eq!(zbuf.read_pod_slice::<MockHeader>(0, 2).unwrap().len(), 2);
+        assert!(zbuf.read_pod_slice::<MockHeader>(0, 3).is_none());
+        assert!(zbuf.read_pod::<MockHeader>(4).is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod config;
 pub mod error;
@@ -9,7 +9,7 @@ pub mod wildcard;
 
 pub use config::FsConfig;
 pub use error::FsError;
-pub use fs_ops::{ClockOps, FileSystemOps, FixedClock, MockFileSystem, OsFileSystem, SystemClock};
+pub use fs_ops::{ClockOps, FileSystemOps, FixedClock, MockFileSystem, SystemClock, reject_if_symlink_or_reparse};
 pub use logging::init_logging;
 pub use types::{
     FileAttributes, FileEntry, FileTimestamps, MutationRecord, PolicyContext, ToolResult, datetime_to_windows_filetime,

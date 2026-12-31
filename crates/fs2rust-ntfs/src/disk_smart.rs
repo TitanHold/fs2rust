@@ -401,6 +401,7 @@ pub fn nvme_log_to_records(
         format!("0x{:02X}", log.critical_warning)
     };
     let detail = serde_json::to_value(log).unwrap_or(Value::Null);
+    #[allow(clippy::cast_possible_truncation)]
     let temp_c_rounded = log
         .composite_temperature_c
         .map(|c| c.round().max(0.0) as u64)

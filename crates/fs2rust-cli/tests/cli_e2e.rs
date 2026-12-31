@@ -459,7 +459,7 @@ fn cli_folder_time_apply_without_max_depth_passes_schema_validation() {
 
     let expected_dt = Utc.with_ymd_and_hms(2025, 11, 10, 8, 30, 0).unwrap();
     let older_dt = Utc.with_ymd_and_hms(2022, 1, 1, 0, 0, 0).unwrap();
-    let os_fs = fs2rust_core::OsFileSystem;
+    let os_fs = fs2rust_os::OsFileSystem;
     use fs2rust_core::FileSystemOps;
     os_fs
         .set_timestamps(

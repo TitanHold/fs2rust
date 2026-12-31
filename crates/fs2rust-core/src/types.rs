@@ -312,12 +312,12 @@ pub fn windows_filetime_to_datetime(filetime: u64) -> Option<DateTime<Utc>> {
     if filetime >= WINDOWS_EPOCH_DIFF_100NS {
         let unix_100ns = filetime - WINDOWS_EPOCH_DIFF_100NS;
         let secs = (unix_100ns / 10_000_000) as i64;
-        let nanos = ((unix_100ns % 10_000_000) * 100) as u32;
+        let nanos = u32::try_from((unix_100ns % 10_000_000) * 100).expect("subsec nanos fit u32");
         Utc.timestamp_opt(secs, nanos).single()
     } else {
         let before_unix_100ns = WINDOWS_EPOCH_DIFF_100NS - filetime;
         let whole_secs = (before_unix_100ns / 10_000_000) as i64;
-        let rem_100ns = (before_unix_100ns % 10_000_000) as u32;
+        let rem_100ns = u32::try_from(before_unix_100ns % 10_000_000).expect("mod 10_000_000 fits u32");
         if rem_100ns == 0 {
             Utc.timestamp_opt(-whole_secs, 0).single()
         } else {
@@ -343,13 +343,20 @@ pub fn datetime_to_windows_filetime(dt: DateTime<Utc>) -> Result<u64, FsError> {
             dt.to_rfc3339()
         )));
     }
-    Ok(total_100ns as u64)
+    u64::try_from(total_100ns).map_err(|_| {
+        FsError::TimeConversion(format!(
+            "timestamp {} is outside Windows FILETIME range",
+            dt.to_rfc3339()
+        ))
+    })
 }
 
 /// Convert a `DateTime<Utc>` into `(dwLowDateTime, dwHighDateTime)`.
 pub fn datetime_to_windows_filetime_parts(dt: DateTime<Utc>) -> Result<(u32, u32), FsError> {
     let ft = datetime_to_windows_filetime(dt)?;
-    Ok((ft as u32, (ft >> 32) as u32))
+    let low = u32::try_from(ft & u64::from(u32::MAX)).expect("low 32 bits fit u32");
+    let high = u32::try_from(ft >> 32).expect("high 32 bits fit u32");
+    Ok((low, high))
 }
 
 /// Convert `std::time::SystemTime` into `DateTime<Utc>`.

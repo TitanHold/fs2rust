@@ -1272,7 +1272,7 @@ fn decode_numeric_char(code: u32) -> Option<char> {
         return Some(char::REPLACEMENT_CHARACTER);
     }
     if (0x80..=0x9F).contains(&code) {
-        let decoded = decode_windows_1252(&[code as u8]);
+        let decoded = decode_windows_1252(&[u8::try_from(code).expect("0x80..=0x9F fits u8")]);
         return decoded.chars().next();
     }
     char::from_u32(code)
