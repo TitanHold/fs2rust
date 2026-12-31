@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fs2rust-core",
+    "crates/fs2rust-os",
     "crates/fs2rust-search",
     "crates/fs2rust-ntfs",
     "crates/fs2rust-data",
@@ -29,6 +30,7 @@ guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 
 fs2rust-core = { path = "crates/fs2rust-core" }
+fs2rust-os = { path = "crates/fs2rust-os" }
 fs2rust-search = { path = "crates/fs2rust-search" }
 fs2rust-ntfs = { path = "crates/fs2rust-ntfs" }
 fs2rust-data = { path = "crates/fs2rust-data" }
@@ -56,9 +58,19 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dirs = "7.0"
 clap = { version = "4.6", features = ["derive"] }
 ctrlc = "3.5"
+zerocopy = { version = "0.8.63", features = ["derive"] }
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"
 
 [profile.release]
 opt-level = 3

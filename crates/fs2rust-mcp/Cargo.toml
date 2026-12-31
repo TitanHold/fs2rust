@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 fs2rust-core.workspace = true
+fs2rust-os.workspace = true
 fs2rust-search.workspace = true
 fs2rust-ntfs.workspace = true
 fs2rust-data.workspace = true

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::cast_possible_truncation)]
+
 use chrono::{TimeZone, Utc};
 use fs2rust_core::{FileAttributes, FileEntry, FileTimestamps, FsError, PolicyContext, datetime_to_windows_filetime};
 #[cfg(windows)]

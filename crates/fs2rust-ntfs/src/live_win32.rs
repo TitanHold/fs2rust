@@ -63,7 +63,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
-const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
+static KERNEL_FILE_GUID: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
 const RPC_E_CHANGED_MODE_HRESULT: i32 = 0x8001_0106u32 as i32;
 const E_ACCESSDENIED_HRESULT: i32 = 0x8007_0005u32 as i32;
 const STG_E_ACCESSDENIED_HRESULT: i32 = 0x8003_0005u32 as i32;
@@ -168,7 +168,7 @@ impl Drop for OwnedPropVariant {
     fn drop(&mut self) {
         // SAFETY: `self.0` is an initialized `PROPVARIANT` owned by `OwnedPropVariant` and cleared once on drop.
         unsafe {
-            let _ = PropVariantClear(&mut self.0);
+            let _ = PropVariantClear(&raw mut self.0);
         }
     }
 }
@@ -218,7 +218,7 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
     let subkey = HSTRING::from(r"SYSTEM\MountedDevices");
     let mut hkey = HKEY::default();
     // SAFETY: `HKEY_LOCAL_MACHINE` is predefined, `subkey` is a valid `HSTRING`, and `hkey` is a stack out-pointer.
-    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey, Some(0), KEY_READ, &mut hkey) };
+    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey, Some(0), KEY_READ, &raw mut hkey) };
     if status != WIN32_ERROR(0) {
         return map;
     }
@@ -227,21 +227,21 @@ fn read_mounted_devices_registry() -> HashMap<String, (Vec<u8>, MountedDeviceTar
     let mut idx = 0u32;
     loop {
         let mut name_buf = [0u16; 512];
-        let mut name_len = name_buf.len() as u32;
+        let mut name_len = u32::try_from(name_buf.len()).expect("512 fits u32");
         let mut val_type = 0u32;
         let mut data_buf = vec![0u8; 1024];
-        let mut data_len = data_buf.len() as u32;
+        let mut data_len = u32::try_from(data_buf.len()).expect("1024 fits u32");
         // SAFETY: `hkey` is open via `_guard`, `name_buf` has `name_len` writable `u16`s, and `data_buf` has `data_len` writable bytes.
         let err = unsafe {
             RegEnumValueW(
                 hkey,
                 idx,
                 Some(PWSTR(name_buf.as_mut_ptr())),
-                &mut name_len,
+                &raw mut name_len,
                 None,
-                Some(&mut val_type),
+                Some(&raw mut val_type),
                 Some(data_buf.as_mut_ptr()),
-                Some(&mut data_len),
+                Some(&raw mut data_len),
             )
         };
         if err == ERROR_NO_MORE_ITEMS {
@@ -315,7 +315,7 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
             GetVolumeInformationW(
                 &root_w,
                 Some(&mut label_buf),
-                Some(&mut serial_raw),
+                Some(&raw mut serial_raw),
                 None,
                 None,
                 Some(&mut fs_buf),
@@ -344,7 +344,15 @@ pub fn list_drive_letters() -> Result<Vec<DriveLetterEntry>, FsError> {
         let mut free_bytes_val = 0u64;
         let has_free_space = if connected {
             // SAFETY: `root_w` is a valid `HSTRING` and `total_bytes_val`/`free_bytes_val` are initialized stack `u64` out-pointers.
-            unsafe { GetDiskFreeSpaceExW(&root_w, None, Some(&mut total_bytes_val), Some(&mut free_bytes_val)) }.is_ok()
+            unsafe {
+                GetDiskFreeSpaceExW(
+                    &root_w,
+                    None,
+                    Some(&raw mut total_bytes_val),
+                    Some(&raw mut free_bytes_val),
+                )
+            }
+            .is_ok()
         } else {
             false
         };
@@ -439,6 +447,7 @@ pub fn query_disk_counters(device_paths: &[String]) -> Result<Vec<DiskPerformanc
 
         let mut buf = AlignedBuf::zeroed(size_of::<DISK_PERFORMANCE>());
         let mut bytes_ret = 0u32;
+        let out_sz = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
         // SAFETY: `handle.0` is an open drive handle and `buf` is an 8-byte aligned `DISK_PERFORMANCE`-sized writable buffer.
         let io_res = unsafe {
             DeviceIoControl(
@@ -447,8 +456,8 @@ pub fn query_disk_counters(device_paths: &[String]) -> Result<Vec<DiskPerformanc
                 None,
                 0,
                 Some(buf.as_mut_ptr().cast()),
-                buf.byte_len() as u32,
-                Some(&mut bytes_ret),
+                out_sz,
+                Some(&raw mut bytes_ret),
                 None,
             )
         };
@@ -511,107 +520,116 @@ unsafe fn extract_kernel_file_tdh(
     let mut io_flags = 0u32;
     let mut file_path = String::new();
 
-    // SAFETY: `rec` is a valid `EVENT_RECORD`, `AlignedBuf` guarantees 8-byte alignment for `TRACE_EVENT_INFO`/`EVENT_PROPERTY_INFO`, and all property reads check `valid_len` and `prop_sz <= 65_536`.
-    unsafe {
-        let mut info_sz = 0u32;
-        let st = TdhGetEventInformation(rec, None, None, &mut info_sz);
-        if info_sz > 0 && (st == 0 || st == 122) {
-            let mut buf = AlignedBuf::zeroed(info_sz as usize);
-            let mut out_sz = info_sz;
-            let info_ptr = buf.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
-            if TdhGetEventInformation(rec, None, Some(info_ptr), &mut out_sz) == 0 {
-                let valid_len = (out_sz as usize).min(buf.byte_len());
-                if let Some(info) = buf.as_ref_with_len::<TRACE_EVENT_INFO>(valid_len) {
-                    let arr_off = std::mem::offset_of!(TRACE_EVENT_INFO, EventPropertyInfoArray);
-                    let max_fit = valid_len.saturating_sub(arr_off) / size_of::<EVENT_PROPERTY_INFO>();
-                    let count = (info.TopLevelPropertyCount as usize).min(64).min(max_fit);
-                    let props_slice = buf
-                        .as_slice_at_with_len::<EVENT_PROPERTY_INFO>(arr_off, count, valid_len)
-                        .unwrap_or(&[]);
+    let mut info_sz = 0u32;
+    // SAFETY: `rec` is a valid `EVENT_RECORD` supplied by `ProcessTrace`, and `info_sz` is writable stack storage.
+    let st = unsafe { TdhGetEventInformation(rec, None, None, &raw mut info_sz) };
+    if info_sz > 0 && (st == 0 || st == 122) {
+        let mut buf = AlignedBuf::zeroed(info_sz as usize);
+        let mut out_sz = info_sz;
+        let info_ptr = buf.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
+        // SAFETY: `rec` is valid and `buf` has 8-byte alignment and `out_sz` writable bytes.
+        let got_info = unsafe { TdhGetEventInformation(rec, None, Some(info_ptr), &raw mut out_sz) };
+        if got_info == 0 {
+            let valid_len = (out_sz as usize).min(buf.byte_len());
+            // SAFETY: `TdhGetEventInformation` populated a valid `TRACE_EVENT_INFO` within `valid_len` bytes.
+            if let Some(info) = unsafe { buf.as_ref_with_len::<TRACE_EVENT_INFO>(valid_len) } {
+                let arr_off = std::mem::offset_of!(TRACE_EVENT_INFO, EventPropertyInfoArray);
+                let max_fit = valid_len.saturating_sub(arr_off) / size_of::<EVENT_PROPERTY_INFO>();
+                let count = (info.TopLevelPropertyCount as usize).min(64).min(max_fit);
+                // SAFETY: `arr_off` and `count` are bounded by `valid_len` within `buf`.
+                let props_slice = unsafe { buf.as_slice_at_with_len::<EVENT_PROPERTY_INFO>(arr_off, count, valid_len) }
+                    .unwrap_or(&[]);
 
-                    for epi in props_slice {
-                        if (epi.Flags.0 & PropertyStruct.0) != 0 {
-                            continue;
-                        }
-                        let Some(name_wide) = buf.read_utf16_nul_within(epi.NameOffset as usize, valid_len) else {
-                            continue;
-                        };
-                        let name = wide_buf_to_string(&name_wide);
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let desc = PROPERTY_DATA_DESCRIPTOR {
-                            PropertyName: name_wide.as_ptr() as u64,
-                            ArrayIndex: u32::MAX,
-                            Reserved: 0,
-                        };
-                        let mut prop_sz = 0u32;
-                        if TdhGetPropertySize(rec, None, &[desc], &mut prop_sz) != 0 || prop_sz == 0 || prop_sz > 65_536
+                for epi in props_slice {
+                    if (epi.Flags.0 & PropertyStruct.0) != 0 {
+                        continue;
+                    }
+                    let Some(name_wide) = buf.read_utf16_nul_within(epi.NameOffset as usize, valid_len) else {
+                        continue;
+                    };
+                    let name = wide_buf_to_string(&name_wide);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let desc = PROPERTY_DATA_DESCRIPTOR {
+                        PropertyName: name_wide.as_ptr() as u64,
+                        ArrayIndex: u32::MAX,
+                        Reserved: 0,
+                    };
+                    let mut prop_sz = 0u32;
+                    // SAFETY: `rec` and `desc` (`name_wide` outlives the call) are valid; `prop_sz` receives required byte size.
+                    let sz_status = unsafe { TdhGetPropertySize(rec, None, &[desc], &raw mut prop_sz) };
+                    if sz_status != 0 || prop_sz == 0 || prop_sz > 65_536 {
+                        continue;
+                    }
+                    let mut pbuf = vec![0u8; prop_sz as usize];
+                    // SAFETY: `rec` and `desc` are valid and `pbuf` has `prop_sz` writable bytes.
+                    if unsafe { TdhGetProperty(rec, None, &[desc], &mut pbuf) } != 0 {
+                        continue;
+                    }
+                    // SAFETY: `epi` was checked non-struct above, so `Anonymous1.nonStructType` is the active union field.
+                    let in_type = i32::from(unsafe { epi.Anonymous1.nonStructType.InType });
+                    let as_u64 = |b: &[u8]| -> Option<u64> {
+                        if in_type == TDH_INTYPE_UINT8.0 || in_type == TDH_INTYPE_INT8.0 {
+                            b.first().copied().map(u64::from)
+                        } else if (in_type == TDH_INTYPE_UINT16.0 || in_type == TDH_INTYPE_INT16.0) && b.len() >= 2 {
+                            Some(u64::from(u16::from_le_bytes([b[0], b[1]])))
+                        } else if (in_type == TDH_INTYPE_UINT32.0
+                            || in_type == TDH_INTYPE_INT32.0
+                            || in_type == TDH_INTYPE_HEXINT32.0)
+                            && b.len() >= 4
                         {
-                            continue;
-                        }
-                        let mut pbuf = vec![0u8; prop_sz as usize];
-                        if TdhGetProperty(rec, None, &[desc], &mut pbuf) != 0 {
-                            continue;
-                        }
-                        let in_type = i32::from(epi.Anonymous1.nonStructType.InType);
-                        let as_u64 = |b: &[u8]| -> Option<u64> {
-                            if in_type == TDH_INTYPE_UINT8.0 || in_type == TDH_INTYPE_INT8.0 {
-                                b.first().copied().map(u64::from)
-                            } else if (in_type == TDH_INTYPE_UINT16.0 || in_type == TDH_INTYPE_INT16.0) && b.len() >= 2
-                            {
-                                Some(u64::from(u16::from_le_bytes([b[0], b[1]])))
-                            } else if (in_type == TDH_INTYPE_UINT32.0
-                                || in_type == TDH_INTYPE_INT32.0
-                                || in_type == TDH_INTYPE_HEXINT32.0)
-                                && b.len() >= 4
-                            {
-                                read_u32_le(b, 0).ok().map(u64::from)
-                            } else if (in_type == TDH_INTYPE_UINT64.0
-                                || in_type == TDH_INTYPE_INT64.0
-                                || in_type == TDH_INTYPE_HEXINT64.0
-                                || in_type == TDH_INTYPE_FILETIME.0)
-                                && b.len() >= 8
-                            {
+                            read_u32_le(b, 0).ok().map(u64::from)
+                        } else if (in_type == TDH_INTYPE_UINT64.0
+                            || in_type == TDH_INTYPE_INT64.0
+                            || in_type == TDH_INTYPE_HEXINT64.0
+                            || in_type == TDH_INTYPE_FILETIME.0)
+                            && b.len() >= 8
+                        {
+                            Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                        } else if in_type == TDH_INTYPE_POINTER.0 || in_type == TDH_INTYPE_SIZET.0 {
+                            if b.len() >= 8 {
                                 Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-                            } else if in_type == TDH_INTYPE_POINTER.0 || in_type == TDH_INTYPE_SIZET.0 {
-                                if b.len() >= 8 {
-                                    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-                                } else if b.len() >= 4 {
-                                    read_u32_le(b, 0).ok().map(u64::from)
-                                } else {
-                                    None
-                                }
+                            } else if b.len() >= 4 {
+                                read_u32_le(b, 0).ok().map(u64::from)
                             } else {
                                 None
                             }
-                        };
+                        } else {
+                            None
+                        }
+                    };
 
-                        if in_type == TDH_INTYPE_UNICODESTRING.0 {
-                            let s = decode_utf16le_nul(&pbuf);
-                            if matches!(name.as_str(), "FileName" | "OpenPath" | "FilePath" | "TargetName")
-                                && file_path.is_empty()
-                            {
-                                file_path = s;
+                    if in_type == TDH_INTYPE_UNICODESTRING.0 {
+                        let s = decode_utf16le_nul(&pbuf);
+                        if matches!(name.as_str(), "FileName" | "OpenPath" | "FilePath" | "TargetName")
+                            && file_path.is_empty()
+                        {
+                            file_path = s;
+                        }
+                    } else if in_type == TDH_INTYPE_ANSISTRING.0 {
+                        let end = pbuf.iter().position(|&b| b == 0).unwrap_or(pbuf.len());
+                        let s = String::from_utf8_lossy(&pbuf[..end]).to_string();
+                        if matches!(name.as_str(), "FileName" | "OpenPath" | "FilePath" | "TargetName")
+                            && file_path.is_empty()
+                        {
+                            file_path = s;
+                        }
+                    } else if let Some(val) = as_u64(&pbuf) {
+                        match name.as_str() {
+                            "IrpPtr" | "Irp" => irp_ptr = val,
+                            "FileObject" => file_object = val,
+                            "FileKey" => file_key = val,
+                            "IoSize" | "TransferSize" => {
+                                io_size = u32::try_from(val.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
                             }
-                        } else if in_type == TDH_INTYPE_ANSISTRING.0 {
-                            let end = pbuf.iter().position(|&b| b == 0).unwrap_or(pbuf.len());
-                            let s = String::from_utf8_lossy(&pbuf[..end]).to_string();
-                            if matches!(name.as_str(), "FileName" | "OpenPath" | "FilePath" | "TargetName")
-                                && file_path.is_empty()
-                            {
-                                file_path = s;
+                            "Status" | "NtStatus" => {
+                                nt_status = u32::try_from(val & u64::from(u32::MAX)).unwrap_or(0);
                             }
-                        } else if let Some(val) = as_u64(&pbuf) {
-                            match name.as_str() {
-                                "IrpPtr" | "Irp" => irp_ptr = val,
-                                "FileObject" => file_object = val,
-                                "FileKey" => file_key = val,
-                                "IoSize" | "TransferSize" => io_size = val.min(u64::from(u32::MAX)) as u32,
-                                "Status" | "NtStatus" => nt_status = val as u32,
-                                "IoFlags" | "Flags" => io_flags = val as u32,
-                                _ => {}
+                            "IoFlags" | "Flags" => {
+                                io_flags = u32::try_from(val & u64::from(u32::MAX)).unwrap_or(0);
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -695,7 +713,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
 
 fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTIES> {
     buf.zero_fill();
-    let total_prop_bytes = buf.capacity_bytes() as u32;
+    let total_prop_bytes = u32::try_from(buf.capacity_bytes()).unwrap_or(u32::MAX);
     // SAFETY: `buf` was zero-filled and `EVENT_TRACE_PROPERTIES` is a POD C struct for which all-zero bytes are valid.
     let props = unsafe { buf.as_mut::<EVENT_TRACE_PROPERTIES>()? };
     props.Wnode.BufferSize = total_prop_bytes;
@@ -703,8 +721,8 @@ fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTI
     props.Wnode.ClientContext = 2; // UTC SystemTime / FILETIME
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     props.FlushTimer = 1;
-    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-    Some(props as *mut EVENT_TRACE_PROPERTIES)
+    props.LoggerNameOffset = u32::try_from(size_of::<EVENT_TRACE_PROPERTIES>()).expect("struct size fits u32");
+    Some(&raw mut *props)
 }
 
 struct EtwSessionGuard {
@@ -716,29 +734,33 @@ struct EtwSessionGuard {
 
 impl Drop for EtwSessionGuard {
     fn drop(&mut self) {
-        // SAFETY: Disables the provider, stops the ETW session with an aligned `EVENT_TRACE_PROPERTIES` buffer and NUL-terminated `name_w`, and closes `consumer_handle` at most once via `.take()`.
-        unsafe {
-            let _ = EnableTraceEx2(
+        // SAFETY: Disables the provider on `self.trace_handle` with no extra pointers.
+        let _ = unsafe {
+            EnableTraceEx2(
                 self.trace_handle,
-                &KERNEL_FILE_GUID,
+                &raw const KERNEL_FILE_GUID,
                 EVENT_CONTROL_CODE_DISABLE_PROVIDER.0,
                 0,
                 0,
                 0,
                 0,
                 None::<*const ENABLE_TRACE_PARAMETERS>,
-            );
-            if let Some(props) = init_etw_properties(&mut self.stop_buf) {
-                let _ = ControlTraceW(
+            )
+        };
+        if let Some(props) = init_etw_properties(&mut self.stop_buf) {
+            // SAFETY: Stops the ETW session with an aligned `EVENT_TRACE_PROPERTIES` buffer and NUL-terminated `name_w`.
+            let _ = unsafe {
+                ControlTraceW(
                     self.trace_handle,
                     PCWSTR(self.name_w.as_ptr()),
                     props,
                     EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            if let Some(ch) = self.consumer_handle.take() {
-                let _ = CloseTrace(ch);
-            }
+                )
+            };
+        }
+        if let Some(ch) = self.consumer_handle.take() {
+            // SAFETY: `ch` is owned by `self.consumer_handle` and closed at most once via `.take()`.
+            let _ = unsafe { CloseTrace(ch) };
         }
     }
 }
@@ -760,113 +782,130 @@ pub fn capture_kernel_file_events(
         events: Mutex::new(Vec::new()),
     }));
 
-    // SAFETY: `start_buf`/`stop_buf` are 8-byte aligned buffers sized for `EVENT_TRACE_PROPERTIES` + logger name; `sink_ptr` is shared read-only (`&EtwFileSink` with `AtomicBool` + `Mutex`) across callbacks and reclaimed via `Box::from_raw` only after `std::thread::scope` joins `ProcessTrace` and `guard` stops the session.
-    unsafe {
-        // Stop any stale session using a separate buffer so ControlTraceW(STOP) never corrupts
-        // the properties struct passed to StartTraceW.
-        if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
-            let _ = ControlTraceW(
+    // Stop any stale session using a separate buffer so ControlTraceW(STOP) never corrupts
+    // the properties struct passed to StartTraceW.
+    if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+        // SAFETY: `stop_props` is an aligned `EVENT_TRACE_PROPERTIES` buffer and `name_w` is NUL-terminated UTF-16.
+        let _ = unsafe {
+            ControlTraceW(
                 CONTROLTRACE_HANDLE::default(),
                 PCWSTR(name_w.as_ptr()),
                 stop_props,
                 EVENT_TRACE_CONTROL_STOP,
-            );
-        }
-
-        let Some(start_props) = init_etw_properties(&mut start_buf) else {
-            drop(Box::from_raw(sink_ptr));
-            return Err(FsError::SourceUnavailable(
-                "failed to initialize aligned EVENT_TRACE_PROPERTIES buffer".to_string(),
-            ));
+            )
         };
+    }
 
-        let mut trace_handle = CONTROLTRACE_HANDLE::default();
-        let err = StartTraceW(&mut trace_handle, PCWSTR(name_w.as_ptr()), start_props);
-        if err != WIN32_ERROR(0) {
-            drop(Box::from_raw(sink_ptr));
-            if err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD {
-                return Err(FsError::PermissionDenied(format!(
-                    "StartTraceW('{session_name}') denied (Win32 {}); run as Administrator or join 'Performance Log Users'",
-                    err.0
-                )));
-            }
-            return Err(map_win32_err("StartTraceW", err));
+    let Some(start_props) = init_etw_properties(&mut start_buf) else {
+        // SAFETY: `sink_ptr` was created via `Box::into_raw` and has not been shared or freed yet.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(FsError::SourceUnavailable(
+            "failed to initialize aligned EVENT_TRACE_PROPERTIES buffer".to_string(),
+        ));
+    };
+
+    let mut trace_handle = CONTROLTRACE_HANDLE::default();
+    // SAFETY: `start_props` is an aligned `EVENT_TRACE_PROPERTIES` buffer, `name_w` is NUL-terminated, and `trace_handle` is stack storage.
+    let err = unsafe { StartTraceW(&raw mut trace_handle, PCWSTR(name_w.as_ptr()), start_props) };
+    if err != WIN32_ERROR(0) {
+        // SAFETY: `sink_ptr` was created via `Box::into_raw` and `StartTraceW` failed before registering callbacks.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        if err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD {
+            return Err(FsError::PermissionDenied(format!(
+                "StartTraceW('{session_name}') denied (Win32 {}); run as Administrator or join 'Performance Log Users'",
+                err.0
+            )));
         }
+        return Err(map_win32_err("StartTraceW", err));
+    }
 
-        let mut guard = EtwSessionGuard {
-            trace_handle,
-            consumer_handle: None,
-            name_w: name_w.clone(),
-            stop_buf,
-        };
+    let mut guard = EtwSessionGuard {
+        trace_handle,
+        consumer_handle: None,
+        name_w: name_w.clone(),
+        stop_buf,
+    };
 
-        let keywords = if include_op_end { 0x1F70u64 } else { 0x1F30u64 };
-        let enable_err = EnableTraceEx2(
+    let keywords = if include_op_end { 0x1F70u64 } else { 0x1F30u64 };
+    // SAFETY: `trace_handle` is an active ETW session handle and `KERNEL_FILE_GUID` is a static provider GUID.
+    let enable_err = unsafe {
+        EnableTraceEx2(
             trace_handle,
-            &KERNEL_FILE_GUID,
+            &raw const KERNEL_FILE_GUID,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
             5, // TRACE_LEVEL_VERBOSE
             keywords,
             0,
             0,
             None::<*const ENABLE_TRACE_PARAMETERS>,
-        );
-        if enable_err != WIN32_ERROR(0) {
-            drop(guard);
-            drop(Box::from_raw(sink_ptr));
-            return Err(map_win32_err("EnableTraceEx2(Kernel-File)", enable_err));
+        )
+    };
+    if enable_err != WIN32_ERROR(0) {
+        drop(guard);
+        // SAFETY: `guard` stopped the ETW session and `OpenTraceW` has not been called yet, so `sink_ptr` has no aliases.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(map_win32_err("EnableTraceEx2(Kernel-File)", enable_err));
+    }
+
+    let mut log_name_w = name_w;
+    // SAFETY: `EVENT_TRACE_LOGFILEW` is a POD C struct valid when all-zero initialized.
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+    logfile.LoggerName = PWSTR(log_name_w.as_mut_ptr());
+    logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(etw_record_callback);
+    logfile.BufferCallback = Some(etw_buffer_callback);
+    logfile.Context = sink_ptr.cast();
+
+    // SAFETY: `logfile` is initialized with valid logger name, callbacks, and `sink_ptr` context.
+    let consumer = unsafe { OpenTraceW(&raw mut logfile) };
+    if consumer.Value == u64::MAX {
+        drop(guard);
+        // SAFETY: `guard` stopped the ETW session and `OpenTraceW` failed, so `sink_ptr` has no active callbacks.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(FsError::SourceUnavailable(format!(
+            "OpenTraceW('{session_name}') failed"
+        )));
+    }
+    guard.consumer_handle = Some(consumer);
+
+    let wait_ms = duration_ms.clamp(50, 30_000);
+    // SAFETY: `sink_ptr` remains valid until `Box::from_raw` after `std::thread::scope` joins the `ProcessTrace` worker.
+    let sink_ref = unsafe { &*sink_ptr };
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            let handles = [consumer];
+            // SAFETY: `consumer` is a valid `PROCESSTRACE_HANDLE` kept alive for the duration of `ProcessTrace`.
+            let _ = unsafe { ProcessTrace(&handles, None, None) };
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        while std::time::Instant::now() < deadline && !sink_ref.stop_flag.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-
-        let mut log_name_w = name_w;
-        let mut logfile: EVENT_TRACE_LOGFILEW = zeroed();
-        logfile.LoggerName = PWSTR(log_name_w.as_mut_ptr());
-        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(etw_record_callback);
-        logfile.BufferCallback = Some(etw_buffer_callback);
-        logfile.Context = sink_ptr.cast();
-
-        let consumer = OpenTraceW(&mut logfile);
-        if consumer.Value == u64::MAX {
-            drop(guard);
-            drop(Box::from_raw(sink_ptr));
-            return Err(FsError::SourceUnavailable(format!(
-                "OpenTraceW('{session_name}') failed"
-            )));
-        }
-        guard.consumer_handle = Some(consumer);
-
-        let wait_ms = duration_ms.clamp(50, 30_000);
-        let sink_ref = &*sink_ptr;
-        std::thread::scope(|s| {
-            let worker = s.spawn(move || {
-                let handles = [consumer];
-                let _ = ProcessTrace(&handles, None, None);
-            });
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-            while std::time::Instant::now() < deadline && !sink_ref.stop_flag.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            sink_ref.stop_flag.store(true, Ordering::Release);
-            if let Some(props_ptr) = init_etw_properties(&mut guard.stop_buf) {
-                let _ = ControlTraceW(
+        sink_ref.stop_flag.store(true, Ordering::Release);
+        if let Some(props_ptr) = init_etw_properties(&mut guard.stop_buf) {
+            // SAFETY: `guard.trace_handle` is active, `guard.name_w` is NUL-terminated, and `props_ptr` is aligned.
+            let _ = unsafe {
+                ControlTraceW(
                     guard.trace_handle,
                     PCWSTR(guard.name_w.as_ptr()),
                     props_ptr,
                     EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            if let Some(ch) = guard.consumer_handle.take() {
-                let _ = CloseTrace(ch);
-            }
-            let _ = worker.join();
-        });
+                )
+            };
+        }
+        if let Some(ch) = guard.consumer_handle.take() {
+            // SAFETY: `ch` is owned by `guard.consumer_handle` and closed once via `.take()`.
+            let _ = unsafe { CloseTrace(ch) };
+        }
+        let _ = worker.join();
+    });
 
-        drop(guard);
-        let sink = Box::from_raw(sink_ptr);
-        let events = sink.events.into_inner().unwrap_or_default();
-        Ok(events)
-    }
+    drop(guard);
+    // SAFETY: `std::thread::scope` joined `worker` and `guard` stopped the ETW session, so no callbacks remain.
+    let sink = unsafe { Box::from_raw(sink_ptr) };
+    let events = sink.events.into_inner().unwrap_or_default();
+    Ok(events)
 }
 
 pub fn watch_folder_changes(
@@ -916,16 +955,17 @@ pub fn watch_folder_changes(
         let mut overlapped: OVERLAPPED = unsafe { zeroed() };
         overlapped.hEvent = event.0;
 
+        let buf_len = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
         // SAFETY: `h_dir.0` is an open overlapped directory handle, and `buf`/`overlapped` stay alive until completion or `CancelIoEx` + `GetOverlappedResult(..., true)`.
         let issued = unsafe {
             ReadDirectoryChangesW(
                 h_dir.0,
                 buf.as_mut_ptr().cast(),
-                buf.byte_len() as u32,
+                buf_len,
                 recursive,
                 notify_filter,
                 None,
-                Some(&mut overlapped),
+                Some(&raw mut overlapped),
                 None,
             )
         };
@@ -933,18 +973,17 @@ pub fn watch_folder_changes(
             return Err(map_windows_core_err("ReadDirectoryChangesW", &e));
         }
 
-        let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        let wait_ms = u32::try_from(remaining.as_millis().min(u128::from(u32::MAX - 1))).unwrap_or(u32::MAX - 1);
         // SAFETY: `event.0` is a valid manual-reset event handle owned by `event`.
         let wait_res = unsafe { WaitForSingleObject(event.0, wait_ms) };
         if wait_res == WAIT_OBJECT_0 {
             let mut bytes_ret = 0u32;
             // SAFETY: `h_dir.0` and `overlapped` correspond to the signaled `ReadDirectoryChangesW` request.
-            if let Err(e) = unsafe { GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, false) } {
-                // SAFETY: Cancel and drain any still-pending async IRP before `overlapped` and `buf` drop on error return.
-                unsafe {
-                    let _ = CancelIoEx(h_dir.0, Some(&overlapped));
-                    let _ = GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, true);
-                }
+            if let Err(e) = unsafe { GetOverlappedResult(h_dir.0, &raw const overlapped, &raw mut bytes_ret, false) } {
+                // SAFETY: Cancel any still-pending async IRP on `h_dir.0`.
+                let _ = unsafe { CancelIoEx(h_dir.0, Some(&raw const overlapped)) };
+                // SAFETY: Drain the cancelled IRP before `overlapped` and `buf` drop on error return.
+                let _ = unsafe { GetOverlappedResult(h_dir.0, &raw const overlapped, &raw mut bytes_ret, true) };
                 return Err(map_windows_core_err("GetOverlappedResult", &e));
             }
             if bytes_ret == 0 {
@@ -960,11 +999,10 @@ pub fn watch_folder_changes(
         } else {
             // Timeout or error: cancel pending async I/O and await completion before dropping buf.
             let mut bytes_ret = 0u32;
-            // SAFETY: Cancels the in-flight overlapped request on `h_dir.0` and blocks in `GetOverlappedResult(..., true)` before `overlapped` or `buf` can drop.
-            unsafe {
-                let _ = CancelIoEx(h_dir.0, Some(&overlapped));
-                let _ = GetOverlappedResult(h_dir.0, &overlapped, &mut bytes_ret, true);
-            }
+            // SAFETY: Cancels the in-flight overlapped request on `h_dir.0`.
+            let _ = unsafe { CancelIoEx(h_dir.0, Some(&raw const overlapped)) };
+            // SAFETY: Blocks in `GetOverlappedResult(..., true)` before `overlapped` or `buf` can drop.
+            let _ = unsafe { GetOverlappedResult(h_dir.0, &raw const overlapped, &raw mut bytes_ret, true) };
             let valid = (bytes_ret as usize).min(buf.byte_len());
             if valid > 0
                 && let Ok(parsed) = parse_file_notify_buffer(watch_dir, &buf.as_bytes()[..valid], Utc::now())
@@ -987,15 +1025,15 @@ pub fn list_process_names() -> Result<HashMap<u32, String>, FsError> {
 
     // SAFETY: `PROCESSENTRY32W` is a POD C struct; zero-initializing it and setting `dwSize` satisfies Toolhelp requirements.
     let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
-    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    pe.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).expect("struct size fits u32");
     let mut map = HashMap::new();
     // SAFETY: `snap.0` is a valid snapshot handle and `pe.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
-    if unsafe { Process32FirstW(snap.0, &mut pe) }.is_ok() {
+    if unsafe { Process32FirstW(snap.0, &raw mut pe) }.is_ok() {
         loop {
             let name = wide_buf_to_string(&pe.szExeFile);
             map.insert(pe.th32ProcessID, name);
             // SAFETY: `snap.0` is a valid snapshot handle and `pe` remains properly sized.
-            if unsafe { Process32NextW(snap.0, &mut pe) }.is_err() {
+            if unsafe { Process32NextW(snap.0, &raw mut pe) }.is_err() {
                 break;
             }
         }
@@ -1011,10 +1049,10 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
 
     // SAFETY: `PROCESSENTRY32W` is a POD C struct; zero-initializing it and setting `dwSize` satisfies Toolhelp requirements.
     let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
-    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    pe.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).expect("struct size fits u32");
     let mut out = Vec::new();
     // SAFETY: `snap.0` is a valid snapshot handle and `pe.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
-    if unsafe { Process32FirstW(snap.0, &mut pe) }.is_ok() {
+    if unsafe { Process32FirstW(snap.0, &raw mut pe) }.is_ok() {
         loop {
             let pid = pe.th32ProcessID;
             let process_name = wide_buf_to_string(&pe.szExeFile);
@@ -1029,14 +1067,14 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
                     Ok(h_proc) => {
                         let h_proc = OwnedHandle(h_proc);
                         let mut path_buf = [0u16; 1024];
-                        let mut path_len = path_buf.len() as u32;
+                        let mut path_len = u32::try_from(path_buf.len()).expect("1024 fits u32");
                         // SAFETY: `h_proc.0` is an open process handle and `path_buf` has `path_len` writable `u16` elements.
                         if unsafe {
                             QueryFullProcessImageNameW(
                                 h_proc.0,
                                 PROCESS_NAME_FORMAT(0),
                                 PWSTR(path_buf.as_mut_ptr()),
-                                &mut path_len,
+                                &raw mut path_len,
                             )
                         }
                         .is_ok()
@@ -1045,7 +1083,7 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
                         }
                         let mut io = IO_COUNTERS::default();
                         // SAFETY: `h_proc.0` is an open process handle and `io` is an initialized stack `IO_COUNTERS` out-struct.
-                        if unsafe { GetProcessIoCounters(h_proc.0, &mut io) }.is_ok() {
+                        if unsafe { GetProcessIoCounters(h_proc.0, &raw mut io) }.is_ok() {
                             counters = IoCounters {
                                 read_operation_count: io.ReadOperationCount,
                                 write_operation_count: io.WriteOperationCount,
@@ -1075,7 +1113,7 @@ pub fn snapshot_process_io() -> Result<Vec<ProcessIoSnapshot>, FsError> {
             });
 
             // SAFETY: `snap.0` is a valid snapshot handle and `pe` remains properly sized.
-            if unsafe { Process32NextW(snap.0, &mut pe) }.is_err() {
+            if unsafe { Process32NextW(snap.0, &raw mut pe) }.is_err() {
                 break;
             }
         }
@@ -1162,16 +1200,18 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         };
         let mut desc_buf = AlignedBuf::zeroed(4096);
         let mut bytes_ret = 0u32;
+        let query_sz = u32::try_from(size_of::<STORAGE_PROPERTY_QUERY>()).expect("struct size fits u32");
+        let desc_buf_sz = u32::try_from(desc_buf.byte_len()).unwrap_or(u32::MAX);
         // SAFETY: `handle.0` is an open physical drive handle, `query` is an initialized `STORAGE_PROPERTY_QUERY`, and `desc_buf` is 8-byte aligned with 4096 writable bytes.
         if unsafe {
             DeviceIoControl(
                 handle.0,
                 IOCTL_STORAGE_QUERY_PROPERTY,
                 Some((&raw const query).cast()),
-                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                query_sz,
                 Some(desc_buf.as_mut_ptr().cast()),
-                desc_buf.byte_len() as u32,
-                Some(&mut bytes_ret),
+                desc_buf_sz,
+                Some(&raw mut bytes_ret),
                 None,
             )
         }
@@ -1201,32 +1241,34 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
             let total_out = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 512;
             let mut in_buf = AlignedBuf::zeroed(total_in);
             let mut out_buf = AlignedBuf::zeroed(total_out);
-            // SAFETY: `in_buf` is zero-initialized and 8-byte aligned; `STORAGE_PROPERTY_QUERY` and `STORAGE_PROTOCOL_SPECIFIC_DATA` at `addl_off` (4-byte aligned) are POD structs within `total_in`.
-            unsafe {
-                if let Some(q) = in_buf.as_mut::<STORAGE_PROPERTY_QUERY>() {
-                    q.PropertyId = StorageDeviceProtocolSpecificProperty;
-                    q.QueryType = PropertyStandardQuery;
-                }
-                if let Some(proto) = in_buf.as_mut_at::<STORAGE_PROTOCOL_SPECIFIC_DATA>(addl_off) {
-                    proto.ProtocolType = ProtocolTypeNvme;
-                    proto.DataType = 2; // NVMeDataTypeLogPage
-                    proto.ProtocolDataRequestValue = 2; // NVME_LOG_PAGE_HEALTH_INFO
-                    proto.ProtocolDataRequestSubValue = 0;
-                    proto.ProtocolDataOffset = size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
-                    proto.ProtocolDataLength = 512;
-                }
+            // SAFETY: `in_buf` is zero-initialized and 8-byte aligned; `STORAGE_PROPERTY_QUERY` is a POD struct within `total_in`.
+            if let Some(q) = unsafe { in_buf.as_mut::<STORAGE_PROPERTY_QUERY>() } {
+                q.PropertyId = StorageDeviceProtocolSpecificProperty;
+                q.QueryType = PropertyStandardQuery;
+            }
+            // SAFETY: `STORAGE_PROTOCOL_SPECIFIC_DATA` at `addl_off` (4-byte aligned) is a POD struct within `total_in`.
+            if let Some(proto) = unsafe { in_buf.as_mut_at::<STORAGE_PROTOCOL_SPECIFIC_DATA>(addl_off) } {
+                proto.ProtocolType = ProtocolTypeNvme;
+                proto.DataType = 2; // NVMeDataTypeLogPage
+                proto.ProtocolDataRequestValue = 2; // NVME_LOG_PAGE_HEALTH_INFO
+                proto.ProtocolDataRequestSubValue = 0;
+                proto.ProtocolDataOffset =
+                    u32::try_from(size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>()).expect("struct size fits u32");
+                proto.ProtocolDataLength = 512;
             }
             let mut ret = 0u32;
+            let in_sz = u32::try_from(total_in).unwrap_or(u32::MAX);
+            let out_sz = u32::try_from(total_out).unwrap_or(u32::MAX);
             // SAFETY: `handle.0` is open, `in_buf` has `total_in` initialized bytes, and `out_buf` has `total_out` writable aligned bytes.
             let nvme_res = unsafe {
                 DeviceIoControl(
                     handle.0,
                     IOCTL_STORAGE_QUERY_PROPERTY,
                     Some(in_buf.as_ptr().cast()),
-                    total_in as u32,
+                    in_sz,
                     Some(out_buf.as_mut_ptr().cast()),
-                    total_out as u32,
-                    Some(&mut ret),
+                    out_sz,
+                    Some(&raw mut ret),
                     None,
                 )
             };
@@ -1263,29 +1305,31 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
         // ATA SMART_RCV_DRIVE_DATA (READ_ATTRIBUTES 0xD0 + READ_THRESHOLDS 0xD1)
         let mut attr_in = SENDCMDINPARAMS {
             cBufferSize: 512,
-            bDriveNumber: idx as u8,
+            bDriveNumber: u8::try_from(idx & 0xFF).expect("masked byte fits u8"),
             ..Default::default()
         };
-        attr_in.irDriveRegs.bFeaturesReg = READ_ATTRIBUTES as u8;
+        attr_in.irDriveRegs.bFeaturesReg = u8::try_from(READ_ATTRIBUTES).expect("READ_ATTRIBUTES fits u8");
         attr_in.irDriveRegs.bSectorCountReg = 1;
         attr_in.irDriveRegs.bSectorNumberReg = 1;
-        attr_in.irDriveRegs.bCylLowReg = SMART_CYL_LOW as u8;
-        attr_in.irDriveRegs.bCylHighReg = SMART_CYL_HI as u8;
-        attr_in.irDriveRegs.bCommandReg = SMART_CMD as u8;
+        attr_in.irDriveRegs.bCylLowReg = u8::try_from(SMART_CYL_LOW).expect("SMART_CYL_LOW fits u8");
+        attr_in.irDriveRegs.bCylHighReg = u8::try_from(SMART_CYL_HI).expect("SMART_CYL_HI fits u8");
+        attr_in.irDriveRegs.bCommandReg = u8::try_from(SMART_CMD).expect("SMART_CMD fits u8");
 
         let out_sz = size_of::<SENDCMDOUTPARAMS>() + 512;
         let mut attr_out_buf = AlignedBuf::zeroed(out_sz);
         let mut ret = 0u32;
+        let attr_in_sz = u32::try_from(size_of::<SENDCMDINPARAMS>()).expect("struct size fits u32");
+        let attr_out_sz = u32::try_from(attr_out_buf.byte_len()).unwrap_or(u32::MAX);
         // SAFETY: `handle.0` is open, `attr_in` is an initialized `SENDCMDINPARAMS`, and `attr_out_buf` provides `out_sz` writable aligned bytes.
         let attr_res = unsafe {
             DeviceIoControl(
                 handle.0,
                 SMART_RCV_DRIVE_DATA,
                 Some((&raw const attr_in).cast()),
-                size_of::<SENDCMDINPARAMS>() as u32,
+                attr_in_sz,
                 Some(attr_out_buf.as_mut_ptr().cast()),
-                attr_out_buf.byte_len() as u32,
-                Some(&mut ret),
+                attr_out_sz,
+                Some(&raw mut ret),
                 None,
             )
         };
@@ -1295,19 +1339,20 @@ pub fn query_disk_smart(disk_indices: &[u32]) -> Result<Vec<DiskSmartRecord>, Fs
                 let attr_512 = &attr_out_buf.as_bytes()[offset..offset + 512];
 
                 let mut thresh_in = attr_in;
-                thresh_in.irDriveRegs.bFeaturesReg = READ_THRESHOLDS as u8;
+                thresh_in.irDriveRegs.bFeaturesReg = u8::try_from(READ_THRESHOLDS).expect("READ_THRESHOLDS fits u8");
                 let mut thresh_out_buf = AlignedBuf::zeroed(out_sz);
                 let mut thresh_ret = 0u32;
+                let thresh_out_sz = u32::try_from(thresh_out_buf.byte_len()).unwrap_or(u32::MAX);
                 // SAFETY: `handle.0` is open, `thresh_in` is an initialized `SENDCMDINPARAMS`, and `thresh_out_buf` provides `out_sz` writable aligned bytes.
                 let thresh_slice = unsafe {
                     DeviceIoControl(
                         handle.0,
                         SMART_RCV_DRIVE_DATA,
                         Some((&raw const thresh_in).cast()),
-                        size_of::<SENDCMDINPARAMS>() as u32,
+                        attr_in_sz,
                         Some(thresh_out_buf.as_mut_ptr().cast()),
-                        thresh_out_buf.byte_len() as u32,
-                        Some(&mut thresh_ret),
+                        thresh_out_sz,
+                        Some(&raw mut thresh_ret),
                         None,
                     )
                 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use fs2rust_core::{FileSystemOps, OsFileSystem};
+use fs2rust_core::FileSystemOps;
 use fs2rust_data::{
     AddrViewProvider, CodegenInput, CodegenTarget, CodegenTemplate, CsvTableProvider, CsvViewOptions, EscapeMode,
     ExifDataViewProvider, HtmlAsTextOptions, HtmlAsTextProvider, SimpleCodeGeneratorProvider, TableCompareOptions,
@@ -24,6 +24,7 @@ use fs2rust_ntfs::{
     NtfsLinksConfig, NtfsLinksViewProvider, PropertySystemConfig, PropertySystemViewProvider, UsnJournalConfig,
     UsnJournalViewProvider,
 };
+use fs2rust_os::OsFileSystem;
 use fs2rust_report::{default_export_options, render_table_report, write_bundle_report, write_table_report};
 use fs2rust_search::{
     BulkChangeSpec, BulkFileTimePreviewProvider, FolderTimeSource, FolderTimeUpdateConfig,

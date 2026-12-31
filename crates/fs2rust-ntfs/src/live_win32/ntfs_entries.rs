@@ -187,18 +187,18 @@ fn enumerate_hardlinks_for_file(path: &Path) -> Vec<String> {
     let path_w = HSTRING::from(path.as_os_str());
     let mut cap = 512usize;
     let mut buf = vec![0u16; cap];
-    let mut len = cap as u32;
+    let mut len = u32::try_from(cap).expect("512 fits u32");
     // SAFETY: `path_w` is a valid `HSTRING` and `buf` provides `len` writable `u16` elements.
-    let first_res = unsafe { FindFirstFileNameW(&path_w, 0, &mut len, PWSTR(buf.as_mut_ptr())) };
+    let first_res = unsafe { FindFirstFileNameW(&path_w, 0, &raw mut len, PWSTR(buf.as_mut_ptr())) };
     let h = match first_res {
         Ok(h) => OwnedFindHandle(h),
         Err(e) => {
-            if ((e.code().0 as u32) & 0xFFFF) == ERROR_MORE_DATA.0 && len > 0 {
+            if (e.code().0.cast_unsigned() & 0xFFFF) == ERROR_MORE_DATA.0 && len > 0 {
                 cap = (len as usize).max(512);
                 buf.resize(cap, 0);
-                len = cap as u32;
+                len = u32::try_from(cap).unwrap_or(u32::MAX);
                 // SAFETY: `buf` was resized to `len` `u16` elements to satisfy `ERROR_MORE_DATA`.
-                let retry_res = unsafe { FindFirstFileNameW(&path_w, 0, &mut len, PWSTR(buf.as_mut_ptr())) };
+                let retry_res = unsafe { FindFirstFileNameW(&path_w, 0, &raw mut len, PWSTR(buf.as_mut_ptr())) };
                 match retry_res {
                     Ok(h2) => OwnedFindHandle(h2),
                     Err(_) => return Vec::new(),
@@ -230,18 +230,18 @@ fn enumerate_hardlinks_for_file(path: &Path) -> Vec<String> {
     push_link(&buf, len, &mut links);
 
     loop {
-        len = buf.len() as u32;
+        len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         // SAFETY: `h.0` is an open find-filename handle and `buf` has `len` writable `u16` elements.
-        let next_res = unsafe { FindNextFileNameW(h.0, &mut len, PWSTR(buf.as_mut_ptr())) };
+        let next_res = unsafe { FindNextFileNameW(h.0, &raw mut len, PWSTR(buf.as_mut_ptr())) };
         match next_res {
             Ok(()) => push_link(&buf, len, &mut links),
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
                 if code == ERROR_MORE_DATA.0 && len > 0 {
                     buf.resize(len as usize + 16, 0);
-                    len = buf.len() as u32;
+                    len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
                     // SAFETY: `buf` was resized to `len` `u16` elements to retry `FindNextFileNameW`.
-                    if unsafe { FindNextFileNameW(h.0, &mut len, PWSTR(buf.as_mut_ptr())) }.is_ok() {
+                    if unsafe { FindNextFileNameW(h.0, &raw mut len, PWSTR(buf.as_mut_ptr())) }.is_ok() {
                         push_link(&buf, len, &mut links);
                         continue;
                     }
@@ -290,7 +290,7 @@ pub fn inspect_ntfs_links(
 
         let mut file_info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `h.0` is an open handle and `file_info` is an initialized stack out-struct.
-        let (file_id, link_count) = if unsafe { GetFileInformationByHandle(h.0, &mut file_info) }.is_ok() {
+        let (file_id, link_count) = if unsafe { GetFileInformationByHandle(h.0, &raw mut file_info) }.is_ok() {
             (
                 (u64::from(file_info.nFileIndexHigh) << 32) | u64::from(file_info.nFileIndexLow),
                 file_info.nNumberOfLinks,
@@ -310,8 +310,8 @@ pub fn inspect_ntfs_links(
                     None,
                     0,
                     Some(rbuf.as_mut_ptr().cast()),
-                    rbuf.byte_len() as u32,
-                    Some(&mut ret),
+                    u32::try_from(rbuf.byte_len()).unwrap_or(u32::MAX),
+                    Some(&raw mut ret),
                     None,
                 )
             };
@@ -422,12 +422,12 @@ pub fn read_file_properties(file_path: &Path) -> Result<Vec<FilePropertyEntry>, 
     for i in 0..count {
         let mut key = PROPERTYKEY::default();
         // SAFETY: `store` is valid, `i < count`, and `key` is an initialized out-struct.
-        if unsafe { store.GetAt(i, &mut key) }.is_err() {
+        if unsafe { store.GetAt(i, &raw mut key) }.is_err() {
             continue;
         }
         let prop_key_str = format_property_key(&key);
         // SAFETY: `key` is a valid `PROPERTYKEY`; any returned `PWSTR` is immediately wrapped in `OwnedCoTaskPwstr` for `CoTaskMemFree`.
-        let canonical_name = unsafe { PSGetNameFromPropertyKey(&key) }
+        let canonical_name = unsafe { PSGetNameFromPropertyKey(&raw const key) }
             .ok()
             .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
             .filter(|s| !s.is_empty())
@@ -435,8 +435,10 @@ pub fn read_file_properties(file_path: &Path) -> Result<Vec<FilePropertyEntry>, 
 
         let mut display_name = canonical_name.clone();
         let mut desc_ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `key` and `IPropertyDescription::IID` are valid and `desc_ptr` receives an owned COM interface pointer on `S_OK`.
-        let has_desc = unsafe { PSGetPropertyDescription(&key, &IPropertyDescription::IID, &mut desc_ptr) }.is_ok()
+        let prop_desc_iid = IPropertyDescription::IID;
+        // SAFETY: `key` and `prop_desc_iid` are valid and `desc_ptr` receives an owned COM interface pointer on `S_OK`.
+        let has_desc = unsafe { PSGetPropertyDescription(&raw const key, &raw const prop_desc_iid, &raw mut desc_ptr) }
+            .is_ok()
             && !desc_ptr.is_null();
         let desc_opt: Option<IPropertyDescription> = if has_desc {
             // SAFETY: `PSGetPropertyDescription` succeeded with a non-null `IPropertyDescription` pointer whose ownership transfers to `from_raw`.
@@ -454,7 +456,7 @@ pub fn read_file_properties(file_path: &Path) -> Result<Vec<FilePropertyEntry>, 
         };
 
         // SAFETY: `store` is valid and `key` was obtained from `store.GetAt`; returned `PROPVARIANT` is wrapped in `OwnedPropVariant`.
-        let pv_res = unsafe { store.GetValue(&key) };
+        let pv_res = unsafe { store.GetValue(&raw const key) };
         let pv = match pv_res {
             Ok(v) => OwnedPropVariant(v),
             Err(_) => continue,
@@ -463,19 +465,19 @@ pub fn read_file_properties(file_path: &Path) -> Result<Vec<FilePropertyEntry>, 
         let vt = unsafe { pv.0.Anonymous.Anonymous.vt.0 };
         let value = if let Some(desc) = &desc_opt {
             // SAFETY: `desc` and `pv.0` are valid COM/PROPVARIANT values; returned `PWSTR` is wrapped in `OwnedCoTaskPwstr`.
-            unsafe { desc.FormatForDisplay(&pv.0, PDFF_DEFAULT) }
+            unsafe { desc.FormatForDisplay(&raw const pv.0, PDFF_DEFAULT) }
                 .ok()
                 .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
                 .unwrap_or_else(|| {
                     // SAFETY: `pv.0` is a valid `PROPVARIANT`; returned `PWSTR` is freed by `OwnedCoTaskPwstr`.
-                    unsafe { PropVariantToStringAlloc(&pv.0) }
+                    unsafe { PropVariantToStringAlloc(&raw const pv.0) }
                         .ok()
                         .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
                         .unwrap_or_default()
                 })
         } else {
             // SAFETY: `pv.0` is a valid `PROPVARIANT`; returned `PWSTR` is freed by `OwnedCoTaskPwstr`.
-            unsafe { PropVariantToStringAlloc(&pv.0) }
+            unsafe { PropVariantToStringAlloc(&raw const pv.0) }
                 .ok()
                 .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
                 .unwrap_or_default()
@@ -503,7 +505,7 @@ pub fn set_file_property(file_path: &Path, canonical_name: &str, value: &str) ->
 
     let mut key = PROPERTYKEY::default();
     // SAFETY: `name_w` is a valid NUL-terminated `HSTRING` and `key` is an initialized stack out-struct.
-    unsafe { PSGetPropertyKeyFromName(&name_w, &mut key) }
+    unsafe { PSGetPropertyKeyFromName(&name_w, &raw mut key) }
         .map_err(|e| FsError::InvalidArgument(format!("unknown property '{canonical_name}': {e}")))?;
 
     // SAFETY: COM is initialized via `_com` and `path_w` is a canonical Win32 shell path `HSTRING`.
@@ -539,9 +541,10 @@ pub fn set_file_property(file_path: &Path, canonical_name: &str, value: &str) ->
     let mut owned_pv = OwnedPropVariant(pv);
 
     // SAFETY: `key` is a valid `PROPERTYKEY` and `owned_pv.0` owns a valid `CoTaskMemAlloc`-backed `VT_LPWSTR` `PROPVARIANT`.
-    let _ = unsafe { PSCoerceToCanonicalValue(&key, &mut owned_pv.0) };
+    let _ = unsafe { PSCoerceToCanonicalValue(&raw const key, &raw mut owned_pv.0) };
     // SAFETY: `store`, `key`, and `owned_pv.0` are valid initialized COM/PROPVARIANT arguments.
-    unsafe { store.SetValue(&key, &owned_pv.0) }.map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
+    unsafe { store.SetValue(&raw const key, &raw const owned_pv.0) }
+        .map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
     // SAFETY: `store` is a valid writable `IPropertyStore` COM interface.
     unsafe { store.Commit() }.map_err(|e| map_windows_core_err("IPropertyStore::Commit", &e))?;
 
@@ -564,7 +567,7 @@ pub fn clear_file_property(file_path: &Path, canonical_name: &str) -> Result<(),
 
     let mut key = PROPERTYKEY::default();
     // SAFETY: `name_w` is a valid NUL-terminated `HSTRING` and `key` is an initialized stack out-struct.
-    unsafe { PSGetPropertyKeyFromName(&name_w, &mut key) }
+    unsafe { PSGetPropertyKeyFromName(&name_w, &raw mut key) }
         .map_err(|e| FsError::InvalidArgument(format!("unknown property '{canonical_name}': {e}")))?;
 
     // SAFETY: COM is initialized via `_com` and `path_w` is a canonical Win32 shell path `HSTRING`.
@@ -576,7 +579,8 @@ pub fn clear_file_property(file_path: &Path, canonical_name: &str) -> Result<(),
     // VT_EMPTY clears/removes the property from the store.
     let empty_pv = OwnedPropVariant(PROPVARIANT::default());
     // SAFETY: `store` and `key` are valid and `empty_pv.0` is a zero-initialized `VT_EMPTY` `PROPVARIANT`.
-    unsafe { store.SetValue(&key, &empty_pv.0) }.map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
+    unsafe { store.SetValue(&raw const key, &raw const empty_pv.0) }
+        .map_err(|e| map_windows_core_err("IPropertyStore::SetValue", &e))?;
     // SAFETY: `store` is a valid writable `IPropertyStore` COM interface.
     unsafe { store.Commit() }.map_err(|e| map_windows_core_err("IPropertyStore::Commit", &e))?;
 
@@ -608,7 +612,8 @@ pub fn read_usn_journal(
 
     let mut journal_data = USN_JOURNAL_DATA_V0::default();
     let mut ret = 0u32;
-    // SAFETY: `h.0` is an open volume handle and `journal_data` is an initialized stack struct of `size_of::<USN_JOURNAL_DATA_V0>()` writable bytes.
+    let jdata_sz = u32::try_from(size_of::<USN_JOURNAL_DATA_V0>()).unwrap_or(u32::MAX);
+    // SAFETY: `h.0` is an open volume handle and `journal_data` is an initialized stack struct of `jdata_sz` writable bytes.
     unsafe {
         DeviceIoControl(
             h.0,
@@ -616,8 +621,8 @@ pub fn read_usn_journal(
             None,
             0,
             Some((&raw mut journal_data).cast()),
-            size_of::<USN_JOURNAL_DATA_V0>() as u32,
-            Some(&mut ret),
+            jdata_sz,
+            Some(&raw mut ret),
             None,
         )
     }
@@ -643,16 +648,18 @@ pub fn read_usn_journal(
                     UsnJournalID: journal_data.UsnJournalID,
                 };
                 let mut bytes_ret = 0u32;
+                let in_sz = u32::try_from(size_of::<READ_USN_JOURNAL_DATA_V0>()).unwrap_or(u32::MAX);
+                let out_sz = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
                 // SAFETY: `h.0` is an open volume handle, `input` is an initialized `READ_USN_JOURNAL_DATA_V0`, and `buf` is an 8-byte aligned 64 KiB output buffer.
                 let io_res = unsafe {
                     DeviceIoControl(
                         h.0,
                         FSCTL_READ_USN_JOURNAL,
                         Some((&raw const input).cast()),
-                        size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                        in_sz,
                         Some(buf.as_mut_ptr().cast()),
-                        buf.byte_len() as u32,
-                        Some(&mut bytes_ret),
+                        out_sz,
+                        Some(&raw mut bytes_ret),
                         None,
                     )
                 };
@@ -689,16 +696,18 @@ pub fn read_usn_journal(
                     HighUsn: journal_data.NextUsn,
                 };
                 let mut bytes_ret = 0u32;
+                let in_sz = u32::try_from(size_of::<MFT_ENUM_DATA_V0>()).unwrap_or(u32::MAX);
+                let out_sz = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
                 // SAFETY: `h.0` is an open volume handle, `input` is an initialized `MFT_ENUM_DATA_V0`, and `buf` is an 8-byte aligned 64 KiB output buffer.
                 let io_res = unsafe {
                     DeviceIoControl(
                         h.0,
                         FSCTL_ENUM_USN_DATA,
                         Some((&raw const input).cast()),
-                        size_of::<MFT_ENUM_DATA_V0>() as u32,
+                        in_sz,
                         Some(buf.as_mut_ptr().cast()),
-                        buf.byte_len() as u32,
-                        Some(&mut bytes_ret),
+                        out_sz,
+                        Some(&raw mut bytes_ret),
                         None,
                     )
                 };

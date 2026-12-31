@@ -12,6 +12,7 @@ description = "File search, bulk time/attribute changer, folder time updater, fo
 
 [dependencies]
 fs2rust-core.workspace = true
+fs2rust-os.workspace = true
 guap-table.workspace = true
 guap-mcp.workspace = true
 chrono.workspace = true

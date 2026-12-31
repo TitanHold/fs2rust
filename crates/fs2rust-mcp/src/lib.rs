@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
-use fs2rust_core::{
-    FileAttributes, FileSystemOps, FileTimestamps, FsError, MockFileSystem, OsFileSystem, PolicyContext,
-};
+use fs2rust_core::{FileAttributes, FileSystemOps, FileTimestamps, FsError, MockFileSystem, PolicyContext};
 use fs2rust_data::{
     AddrViewProvider, CodegenInput, CodegenTarget, CodegenTemplate, ContactFormat, CsvTableProvider, CsvViewOptions,
     EscapeMode, ExifDataViewProvider, HtmlAsTextOptions, HtmlAsTextProvider, SimpleCodeGeneratorProvider,
@@ -25,6 +23,7 @@ use fs2rust_ntfs::{
     ProcessIoSnapshot, PropertySystemConfig, PropertySystemSetAction, PropertySystemViewProvider, UsnJournalConfig,
     UsnJournalViewProvider, UsnQueryMode, UsnRecord,
 };
+use fs2rust_os::OsFileSystem;
 use fs2rust_search::{
     BulkChangeSpec, BulkFileTimeAction, BulkFileTimePreviewProvider, FolderTimeSource, FolderTimeUpdateAction,
     FolderTimeUpdateConfig, FolderTimeUpdatePreviewProvider, FoldersReportConfig, FoldersReportProvider,
@@ -155,7 +154,11 @@ pub fn build_synthetic_jpeg_exif_bytes() -> Vec<u8> {
     let mut jpeg = Vec::with_capacity(2 + 2 + app1_payload_len + 2);
     jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
     jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
-    jpeg.extend_from_slice(&(app1_payload_len as u16).to_be_bytes());
+    jpeg.extend_from_slice(
+        &u16::try_from(app1_payload_len)
+            .expect("APP1 payload fits u16")
+            .to_be_bytes(),
+    );
     jpeg.extend_from_slice(b"Exif\0\0");
     jpeg.extend_from_slice(&tiff);
     jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI

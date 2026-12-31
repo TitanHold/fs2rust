@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::cast_possible_truncation)]
+
 use fs2rust_data::addr::{AddrViewProvider, ContactFormat, decode_base64};
 use fs2rust_data::codegen::{
     CodegenInput, CodegenTarget, CodegenTemplate, EscapeMode, SimpleCodeGeneratorProvider, generate_code,
