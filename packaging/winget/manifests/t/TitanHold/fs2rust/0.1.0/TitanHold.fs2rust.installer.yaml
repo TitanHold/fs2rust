@@ -7,8 +7,6 @@ NestedInstallerType: portable
 NestedInstallerFiles:
   - RelativeFilePath: fs2rust.exe
     PortableCommandAlias: fs2rust
-  - RelativeFilePath: fs2rust-win32.exe
-    PortableCommandAlias: fs2rust-win32
   - RelativeFilePath: fs2rust-iced.exe
     PortableCommandAlias: fs2rust-iced
   - RelativeFilePath: fs2rust-mcp.exe

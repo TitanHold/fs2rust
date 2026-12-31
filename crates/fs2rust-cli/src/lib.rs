@@ -114,7 +114,7 @@ pub enum Commands {
     },
     /// Run or inspect the JSON-RPC 2.0 (2024-11-05) stdio MCP server
     Mcp(McpArgs),
-    /// Launch the desktop GUI (Win32 native by default, or --iced)
+    /// Launch the Iced 0.14 desktop GUI
     Gui(GuiArgs),
     /// Execute a registered mutating ActionCommand under policy gates
     Action(ActionArgs),
@@ -470,7 +470,7 @@ pub struct McpArgs {
 
 #[derive(Args, Debug)]
 pub struct GuiArgs {
-    /// Launch cross-platform Iced 0.14 GUI instead of native Win32 GUI
+    /// Compatibility flag (Iced 0.14 GUI is launched unconditionally)
     #[arg(long)]
     pub iced: bool,
 }
@@ -640,15 +640,9 @@ fn dispatch_gated_action(cli: &Cli, wiring: SuiteWiring, action_id: &str, mut ar
     }
 }
 
-fn launch_sibling_gui(iced: bool) -> Result<()> {
-    let exe_name = if iced {
-        if cfg!(windows) {
-            "fs2rust-iced.exe"
-        } else {
-            "fs2rust-iced"
-        }
-    } else if cfg!(windows) {
-        "fs2rust-win32.exe"
+fn launch_sibling_gui(_iced: bool) -> Result<()> {
+    let exe_name = if cfg!(windows) {
+        "fs2rust-iced.exe"
     } else {
         "fs2rust-iced"
     };

@@ -9,7 +9,7 @@ winget validate --manifest .\packaging\winget\manifests\t\TitanHold\fs2rust\0.1.
 wingetcreate submit .\packaging\winget\manifests\t\TitanHold\fs2rust\0.1.0
 ```
 
-Installed portable command aliases: `fs2rust`, `fs2rust-win32`, `fs2rust-iced`, `fs2rust-mcp`.
+Installed portable command aliases: `fs2rust`, `fs2rust-iced`, `fs2rust-mcp`.
 
 ## 2. Homebrew (`Linux`; macOS is currently not supported for the time being)
 
