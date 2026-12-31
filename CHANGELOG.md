@@ -5,6 +5,9 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `Y
 
 ## [Unreleased]
 
+### Removed
+- **Win32 Desktop UI Removal**: Retired `fs2rust-win32` and `guap-gui-win32` dependencies; consolidated desktop UI onto `fs2rust-iced` (`iced 0.14` with `tiny-skia` software rendering). Preserved `fs2rust-os` and `fs2rust-ntfs` Win32 OS/FFI backends.
+
 ### Added & Changed
 - **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Schema Parity, `guap/rollback` & Mid-Flight Batch Recovery**:
@@ -20,4 +23,4 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `Y
 - `fs2rust-core`: Shared errors, `FileSystemOps` abstraction, `PolicyContext` path/mutation guards, FILETIME decoders, wildcard matcher, and stderr `tracing` setup.
 - `fs2rust-report`: `guap-export` integration across all 7 formats plus CSV formula neutralization and SHA-256/512 Merkle chain-of-custody manifests.
 - `fs2rust-mcp`: JSON-RPC 2.0 (`2024-11-05`) stdio server registering all 24 `TableProvider`s and 8 mutating `ActionCommand`s with `-32003` policy gates.
-- `fs2rust-cli`, `fs2rust-win32`, and `fs2rust-iced`: Unified CLI (`fs2rust`) and dual native Win32 (`winsafe`) / cross-platform Iced (`0.14`) desktop consoles.
+- `fs2rust-cli` and `fs2rust-iced`: Unified CLI (`fs2rust`) and cross-platform Iced (`0.14`) desktop console (originally also shipped with `fs2rust-win32`, removed in Unreleased).

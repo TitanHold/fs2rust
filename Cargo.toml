@@ -9,7 +9,6 @@ members = [
     "crates/fs2rust-report",
     "crates/fs2rust-mcp",
     "crates/fs2rust-cli",
-    "crates/fs2rust-win32",
     "crates/fs2rust-iced",
 ]
 
@@ -25,7 +24,6 @@ authors = ["GUAP Contributors"]
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
 guap-export = { path = "../guap-kit/crates/guap-export" }
-guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" }
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 
@@ -36,7 +34,6 @@ fs2rust-ntfs = { path = "crates/fs2rust-ntfs" }
 fs2rust-data = { path = "crates/fs2rust-data" }
 fs2rust-report = { path = "crates/fs2rust-report" }
 fs2rust-mcp = { path = "crates/fs2rust-mcp" }
-embed-resource = "3.0"
 
 anyhow = "1.0"
 thiserror = "2.0"

@@ -11,7 +11,7 @@ The workspace consists of 9 modular crates under `crates/`:
 - `fs2rust-report`: Multi-format reporting and SHA-256/512 Merkle chain-of-custody manifests.
 - `fs2rust-mcp`: Policy-gated JSON-RPC 2.0 stdio MCP server (`ReadOnlyOnly` default).
 - `fs2rust-cli`: `clap` 4.6 derive CLI (`fs2rust`).
-- `fs2rust-win32` & `fs2rust-iced`: Dual desktop GUI hosts built on `guap-gui-win32` and `guap-gui-iced`.
+- `fs2rust-iced`: Cross-platform Iced 0.14 (`tiny-skia`) desktop GUI host built on `guap-gui-iced`.
 
 ## Safety & Scope Rules
 - **No DLL Injection / API Hooking**: Never introduce process injection or global API hooking; live telemetry uses standard Win32/IOCTL/ETW APIs only.

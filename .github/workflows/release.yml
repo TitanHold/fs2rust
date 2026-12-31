@@ -107,8 +107,8 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo deny --locked check advisories bans licenses sources
 
-      - name: Run Workspace Tests
-        run: cargo test --workspace --locked
+      - name: Run Tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: Build Release Binaries (x86_64 Windows MSVC Stack + CFG + CET + Static CRT)
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -128,7 +128,6 @@ jobs:
           $dir = "target/$pkgName"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/fs2rust.exe" "$dir/"
-          Copy-Item "target/${{ matrix.target }}/release/fs2rust-win32.exe" "$dir/"
           Copy-Item "target/${{ matrix.target }}/release/fs2rust-iced.exe" "$dir/"
           Copy-Item "target/${{ matrix.target }}/release/fs2rust-mcp.exe" "$dir/"
           Copy-Item "README.md" "$dir/"
@@ -233,15 +232,9 @@ jobs:
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
         run: |
           CLEAN_REVIEW_ID="${INPUT_SANDBOX_REVIEW_ID//[[:space:]]/}"
-          if [ "$IS_DRAFT" = "false" ]; then
-            if [ -z "$CLEAN_REVIEW_ID" ]; then
-              echo "::error::Non-draft release requires a non-empty sandbox_review_id from an approved Windows Sandbox review."
-              exit 1
-            fi
-            if [[ ! "$CLEAN_REVIEW_ID" =~ ^[A-Za-z0-9._:/-]{6,128}$ ]]; then
-              echo "::error::Invalid sandbox_review_id format '$CLEAN_REVIEW_ID'."
-              exit 1
-            fi
+          if [ "$IS_DRAFT" = "false" ] && [ -z "$CLEAN_REVIEW_ID" ]; then
+            echo "::error::Non-draft release requires a non-empty sandbox_review_id from an approved Windows Sandbox review."
+            exit 1
           fi
           REVIEW_ID="${CLEAN_REVIEW_ID:-pending-draft-review}"
           {

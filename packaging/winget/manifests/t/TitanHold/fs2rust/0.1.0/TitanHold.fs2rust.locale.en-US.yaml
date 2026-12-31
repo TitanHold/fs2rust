@@ -11,7 +11,7 @@ PackageUrl: https://guap.ca/fs2rust/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/fs2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 TitanHold
-ShortDescription: 24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with dual GUIs, CLI, and MCP server.
+ShortDescription: 24-tool pure-Rust filesystem search, NTFS/disk telemetry, and structured data suite with Iced 0.14 GUI, CLI, and MCP server.
 Description: >-
   fs2rust is a 24-tool filesystem search, NTFS/disk/ETW telemetry, and structured data
   inspection suite built in Rust (Edition 2024) on guap-kit. It covers recursive file
@@ -19,7 +19,7 @@ Description: >-
   streaming multi-hashing, drive letters, disk counters, ETW Kernel-File activity/errors,
   ATA/NVMe S.M.A.R.T., Alternate Data Streams, NTFS links, Property System, $UsnJrnl,
   CSV/TSV viewing, table diffs, tabular queries, pure-Rust EXIF, codegen, HTML-to-text,
-  and vCard/LDIF contacts, with dual Win32 (WinSafe) & Iced 0.14 GUIs, 7-format exports
+  and vCard/LDIF contacts, with cross-platform Iced 0.14 GUI (`tiny-skia`), 7-format exports
   with SHA-256/512 Merkle custody, and a read-only-default MCP JSON-RPC stdio server.
 Moniker: fs2rust
 Tags:

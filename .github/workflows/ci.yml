@@ -7,7 +7,7 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
   schedule:
-    - cron: "15 9 * * 1"
+    - cron: "45 8 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,6 +32,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
 
     - name: Checkout pinned shared guap-kit workspace
       shell: bash
@@ -101,6 +103,8 @@ jobs:
     timeout-minutes: 15
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
 
     - name: Checkout pinned shared guap-kit workspace
       shell: bash

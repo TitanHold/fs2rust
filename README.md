@@ -5,7 +5,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange.svg)](Cargo.toml)
 [![Workspace: 9 Crates](https://img.shields.io/badge/Workspace-9%20Crates-emerald.svg)](Cargo.toml)
-[![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/fs2rust-win32)
+[![GUI: Iced 0.14 (tiny-skia)](https://img.shields.io/badge/GUI-Iced%200.14%20(tiny--skia)-cyan.svg)](crates/fs2rust-iced)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/fs2rust-mcp)
 
 > [!WARNING]
@@ -20,16 +20,15 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 - **Initial v1 Alpha Release (`2026.12.20-a307`)**: [FS2Rust v1 Alpha (2026.12.20-a307)](https://github.com/TitanHold/fs2rust/releases/tag/2026.12.20-a307) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
-| Native Win32 (`fs2rust-win32.exe`) | Cross-Platform Iced 0.14 (`fs2rust-iced`) |
-| :---: | :---: |
-| ![fs2rust Win32 GUI](docs/screenshots/fs2rust-win32.png) | ![fs2rust Iced GUI](docs/screenshots/fs2rust-iced.png) |
+| Cross-Platform Iced 0.14 (`fs2rust-iced`, `tiny-skia`) |
+| :---: |
+| ![fs2rust Iced GUI](docs/screenshots/fs2rust-iced.png) |
 <!-- GUAP-ALPHA-END -->
 
 **`fs2rust`** is a 100% pure-Rust 24-tool filesystem search, NTFS/USN/ATA SMART telemetry, and structured CSV/EXIF/HTML/vCard data suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
-1. **`fs2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
-2. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`tiny-skia` pure-Rust software renderer).
-3. **`fs2rust`** — Unified `clap 4.6` CLI (`search`, `ntfs`, `data`, `mcp`, `gui`, `action`, `list`, `export`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, `--dry-run`, and Merkle custody exports.
-4. **`fs2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **32 tools** (**24** read-only `TableProvider`s + **8** mutating `ActionCommand`s), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, wiring **7** compensating `guap/rollback` handlers (`alternate_stream_delete` is irreversible), and performing reverse-order mid-flight rollback across batch mutations.
+1. **`fs2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`tiny-skia` pure-Rust software renderer, zero GPU dependency).
+2. **`fs2rust`** — Unified `clap 4.6` CLI (`search`, `ntfs`, `data`, `mcp`, `gui`, `action`, `list`, `export`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, `--dry-run`, and Merkle custody exports.
+3. **`fs2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **32 tools** (**24** read-only `TableProvider`s + **8** mutating `ActionCommand`s), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, wiring **7** compensating `guap/rollback` handlers (`alternate_stream_delete` is irreversible), and performing reverse-order mid-flight rollback across batch mutations.
 
 ---
 
@@ -62,7 +61,6 @@ fs2rust/
     ├── fs2rust-report/         # guap-export integration (7 formats) + SHA-256/512 Merkle CustodyManifest
     ├── fs2rust-mcp/            # Policy-gated MCP JSON-RPC 2.0 stdio server (`fs2rust-mcp`, 32 endpoints)
     ├── fs2rust-cli/            # Unified CLI (`fs2rust`)
-    ├── fs2rust-win32/          # Native Win32 GUI (`fs2rust-win32`)
     └── fs2rust-iced/           # Cross-platform Iced 0.14 GUI (`fs2rust-iced`)
 ```
 
@@ -108,7 +106,7 @@ fs2rust/
 
 ---
 
-## Usage Examples (CLI, Dual GUI & MCP)
+## Usage Examples (CLI, GUI & MCP)
 
 ```powershell
 # List all 24 tools and 8 policy-gated mutating actions
@@ -126,9 +124,9 @@ fs2rust --offline --format json ntfs usn
 # Policy-gated mutation preview vs confirmation
 fs2rust --dry-run action alternate_stream_delete --args '{"file_path":"sample.txt","stream_name":"Zone.Identifier"}'
 
-# Launch GUIs or MCP server
-fs2rust gui              # Native Win32 GUI (fs2rust-win32)
-fs2rust gui --iced       # Cross-platform Iced 0.14 GUI (fs2rust-iced)
+# Launch GUI or MCP server
+fs2rust gui              # Cross-platform Iced 0.14 GUI (fs2rust-iced)
+fs2rust gui --iced       # Compatibility alias for Iced 0.14 GUI (fs2rust-iced)
 fs2rust mcp --tools      # Dump all 32 MCP tool schemas (24 read-only + 8 mutating)
 fs2rust mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
 fs2rust-mcp --offline --allow-mutating --rollback-dir ./rollbacks  # Standalone MCP with persisted RollbackSnapshots
@@ -151,7 +149,7 @@ Browse the full [`fs2rust` Project Wiki](https://github.com/TitanHold/fs2rust/wi
 - [Architecture](https://github.com/TitanHold/fs2rust/wiki/Architecture)
 - [NTFS, USN, SMART, Data & 24-Tool Matrix](https://github.com/TitanHold/fs2rust/wiki/NTFS-USN-SMART-Data-and-24-Tool-Matrix)
 - [CLI Reference](https://github.com/TitanHold/fs2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/fs2rust/wiki/Dual-GUI-Guide)
+- [GUI Guide (Iced 0.14)](https://github.com/TitanHold/fs2rust/wiki/Dual-GUI-Guide)
 - [GUI Framework Decision & Comparison](https://github.com/TitanHold/fs2rust/wiki/GUI-Framework-Decision-and-Comparison)
 - [MCP Server Guide](https://github.com/TitanHold/fs2rust/wiki/MCP-Server-Guide)
 - [Reports & Forensic Exports](https://github.com/TitanHold/fs2rust/wiki/Reports-and-Forensic-Exports)

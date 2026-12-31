@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in fs2rust (CLI, Win32/Iced GUI, or MCP server)
+description: Report a bug in fs2rust (CLI, Iced GUI, or MCP server)
 title: "[bug]: "
 labels: ["bug"]
 body:
@@ -13,7 +13,6 @@ body:
       label: Component
       options:
         - fs2rust (CLI)
-        - fs2rust-win32 (Win32 GUI)
         - fs2rust-iced (Iced 0.14 GUI)
         - fs2rust-mcp (MCP server)
         - fs2rust-search / fs2rust-ntfs / fs2rust-data / fs2rust-report
